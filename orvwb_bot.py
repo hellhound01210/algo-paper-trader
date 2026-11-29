@@ -31,12 +31,12 @@ CAPITAL_PER_TRADE = 100000.0
 LIVE_START_CAPITAL_1X = 50000.0
 MAX_DAILY_TRADES_CAP = 1
 MAX_WATCHLIST_STOCKS = 10
-MIN_SCREENER_STOCKS = 5     # Lowered from 8 -> 5 so choppy months still use passing NSE screener leaders
-SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
-POLL_DELAY_SECONDS = 15     # Wait 15s after each 5m candle close so Angel One finalizes OHLCV
-EOD_EXIT_BAR_HHMM = "14:55" # 14:55 5m bar closes at 15:00 IST (ahead of Angel One 3:05-3:10 PM CAS cutoff)
+SLIPPAGE_PER_SIDE = 0.0005    # 0.05% per side = 0.10% round-trip slippage
+POLL_DELAY_SECONDS = 15       # Wait 15s after each 5m candle close so Angel One finalizes OHLCV
+ENTRY_END_BAR_HHMM = "10:15"  # Last 5m entry bar is 10:15-10:20 IST (tightened 09:30-10:20 window)
+EOD_EXIT_BAR_HHMM = "14:55"   # 14:55 5m bar closes at 15:00 IST (ahead of Angel One 3:05-3:10 PM CAS cutoff)
 
-# Fallback Institutional Portfolio (NSE-only, ordered strongest-first; capped to MAX_WATCHLIST_STOCKS)
+# Fallback Institutional Portfolio (used ONLY if ORVWB_Screener_Ranked.csv is missing or unreadable)
 DEFAULT_WATCHLIST = [
     {"symbol": "POLICYBZR", "exchange": "NSE", "token": None},
     {"symbol": "MCX", "exchange": "NSE", "token": None},
@@ -52,16 +52,15 @@ DEFAULT_WATCHLIST = [
 
 
 def load_dynamic_watchlist(
-    default_list: list, min_stocks: int = MIN_SCREENER_STOCKS, max_stocks: int = MAX_WATCHLIST_STOCKS
+    default_list: list, max_stocks: int = MAX_WATCHLIST_STOCKS
 ) -> tuple:
     fallback = default_list[:max_stocks]
-    fallback_label = f"Fallback Default ({len(fallback)} NSE)"
     if not os.path.exists(SCREENER_FILE):
-        return fallback, fallback_label
+        return fallback, f"Fallback Default ({len(fallback)} NSE; screener CSV missing)"
     try:
         scr = pd.read_csv(SCREENER_FILE)
         if scr.empty or "Quality_Gate" not in scr.columns:
-            return fallback, fallback_label
+            return fallback, f"Fallback Default ({len(fallback)} NSE; invalid screener CSV)"
 
         sort_cols = [c for c in ("Composite_Score_INR", "Profit_Factor", "Recent_45d_PnL_INR") if c in scr.columns]
         if not sort_cols:
@@ -81,22 +80,16 @@ def load_dynamic_watchlist(
             .head(max_stocks)
         )
 
-        if len(passed) < min_stocks:
-            print(f"⚠️ Screener has only {len(passed)} passing NSE stocks (< {min_stocks}). Using fallback watchlist.")
-            return fallback, f"Fallback Default ({len(fallback)} NSE; screener had {len(passed)}/{min_stocks})"
-
         dynamic_list = []
         for ticker_str in passed["Ticker"].astype(str):
             if "." in ticker_str:
                 sym, exch = ticker_str.split(".", 1)
                 dynamic_list.append({"symbol": sym.strip(), "exchange": exch.strip(), "token": None})
 
-        if len(dynamic_list) >= min_stocks:
-            return dynamic_list, f"Screener CSV ({len(dynamic_list)} NSE)"
-        return fallback, fallback_label
+        return dynamic_list, f"Screener CSV ({len(dynamic_list)} NSE)"
     except Exception as e:
         print(f"⚠️ Error loading dynamic watchlist ({e}). Using fallback watchlist.")
-        return fallback, fallback_label
+        return fallback, f"Fallback Default ({len(fallback)} NSE; read error)"
 
 
 WATCHLIST, WATCHLIST_SOURCE = load_dynamic_watchlist(DEFAULT_WATCHLIST)
@@ -416,7 +409,7 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str) -> list:
         or_mid = (or_high + or_low) * 0.5
         or_width = or_high - or_low
 
-        entry_end = "11:10" if use_eng_a else "11:25"
+        entry_end = ENTRY_END_BAR_HHMM  # Tightened: 09:30-10:20 IST (last 5m bar 10:15)
         active_bars = day_df.between_time("09:30", EOD_EXIT_BAR_HHMM)
         if len(active_bars) < 1:
             continue
@@ -658,7 +651,7 @@ def apply_adaptive_conviction_sizing(df: pd.DataFrame, today_str: str = "") -> p
         .transform(lambda x: x.shift(1).expanding(min_periods=3).mean())
         .fillna(0.35)
     )
-    is_prime_time = df["Entry_Time"] <= "10:15"
+    is_prime_time = df["Entry_Time"] <= ENTRY_END_BAR_HHMM
 
     same_side_cnt, opp_side_cnt = [], []
     for idx, row in df.iterrows():
@@ -773,7 +766,7 @@ def send_telegram_summary(today_str: str, today_df: pd.DataFrame, combined_df: p
         c_n, c_wr, c_pf, c_tot, c_dd = 0, 0.0, 0.0, 0.0, 0.0
 
     lines = [f"📊 <b>ORVWB v6 Command Report ({html.escape(today_str)})</b>"]
-    lines.append(f"<i>({html.escape(WATCHLIST_SOURCE)} | 2026 Angel One MIS, 15:00 CAS Exit &amp; 0.10% RT Slip)</i>")
+    lines.append(f"<i>({html.escape(WATCHLIST_SOURCE)} | 09:30–10:20 Entries | 15:00 CAS Exit &amp; 0.10% RT Slip)</i>")
     if today_df.empty:
         lines.append(f"• <b>Today's Action:</b> No setups triggered across the {roster_count}-stock NSE watchlist.")
     else:
@@ -853,6 +846,15 @@ def run_continuous_live_loop():
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
 
+    if not WATCHLIST:
+        msg = (
+            f"⏸️ <b>ORVWB v6 Stand-Down ({today_str})</b>\n"
+            f"• 0 NSE stocks passed the 99-day screener gate ({html.escape(WATCHLIST_SOURCE)}). No trades today."
+        )
+        print(msg)
+        send_telegram_text(msg)
+        return
+
     # Early single-pass exit on weekends or after 15:01 IST (prevents duplicate 99d downloads)
     if now_ist.weekday() >= 5 or now_ist.strftime("%H:%M") >= "15:01":
         print(f"Weekend/post-close run detected ({today_str} | {WATCHLIST_SOURCE}). Running single pass...")
@@ -894,7 +896,8 @@ def run_continuous_live_loop():
 
     send_telegram_text(
         f"🟢 <b>ORVWB v6 Shadow-Live Engine Armed ({today_str})</b>\n"
-        f"• <b>Watchlist Source:</b> {html.escape(WATCHLIST_SOURCE)} (Loaded: {len(token_cache)}/{MAX_WATCHLIST_STOCKS})\n"
+        f"• <b>Watchlist Source:</b> {html.escape(WATCHLIST_SOURCE)} (Loaded: {len(token_cache)}/{len(WATCHLIST)})\n"
+        f"• <b>Entry Window:</b> <code>09:30–10:20 IST</code> (last 5m bar <code>{ENTRY_END_BAR_HHMM}</code>)\n"
         f"• <b>Slot #1 Tie-Breaker:</b> Conviction Tier → Screener Rank\n"
         f"• <b>Cost Model:</b> 2026 Angel One MIS Taxes (Rounded) + 0.10% RT Slip\n"
         f"• <b>CAS-Safe EOD Cutoff:</b> <code>15:00 IST</code> (14:55 bar close)\n"
@@ -986,6 +989,14 @@ if __name__ == "__main__":
         run_continuous_live_loop()
     else:
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        if not WATCHLIST:
+            msg = (
+                f"⏸️ <b>ORVWB v6 Stand-Down ({today_str})</b>\n"
+                f"• 0 NSE stocks passed the 99-day screener gate ({html.escape(WATCHLIST_SOURCE)}). No trades today."
+            )
+            print(msg)
+            send_telegram_text(msg)
+            sys.exit(0)
         print(f"=== Running ORVWB v6 Single-Pass Bot ({WATCHLIST_SOURCE}) for {today_str} ===")
         smart_api = get_angel_session()
         scrip_df = load_token_map()
