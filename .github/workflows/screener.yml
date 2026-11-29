@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 5
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -36,6 +38,7 @@ jobs:
 
       - name: Execute Two-Stage Institutional Screener
         env:
+          PYTHONUNBUFFERED: '1'
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
           ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
@@ -46,9 +49,28 @@ jobs:
 
       - name: Commit and Push Ranked Screener CSV
         run: |
-          if [ -f ORVWB_Screener_Ranked.csv ]; then
-            git config --global user.name "actions-user"
-            git config --global user.email "actions@github.com"
+          if [ -s ORVWB_Screener_Ranked.csv ] && [ "$(wc -l < ORVWB_Screener_Ranked.csv)" -gt 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add ORVWB_Screener_Ranked.csv
-            git diff --staged --quiet || (git commit -m "Auto-update ORVWB v6 99-day institutional screener" && git pull --rebase --autostash origin main && git push)
+            if ! git diff --staged --quiet; then
+              git commit -m "Auto-update ORVWB v6 99-day institutional screener"
+              pushed=false
+              for attempt in 1 2 3; do
+                if git pull --rebase --autostash origin main && git push; then
+                  pushed=true
+                  break
+                fi
+                echo "Push attempt $attempt failed; retrying in 5s..."
+                sleep 5
+              done
+              if [ "$pushed" != "true" ]; then
+                echo "Failed to push ORVWB_Screener_Ranked.csv after 3 attempts."
+                exit 1
+              fi
+            else
+              echo "No changes to ORVWB_Screener_Ranked.csv."
+            fi
+          else
+            echo "Skipping commit: ORVWB_Screener_Ranked.csv missing or empty."
           fi
