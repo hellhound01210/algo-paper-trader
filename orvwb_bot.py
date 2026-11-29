@@ -1,39 +1,110 @@
-import os
-import time
-import urllib.request
-import urllib.parse
+import html
 import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
+
 import numpy as np
 import pandas as pd
 import pyotp
-import yfinance as yf
 from SmartApi import SmartConnect
 
-# ==============================================================================
-# 1. CONFIGURATION (ORVWB v7: HYBRID TOP-9 RVOL + PRIME 10:15 + NIFTY 5M REGIME)
-# ==============================================================================
-LEDGER_FILE = "ORVWB_v6_Elite_Ledger.csv"   # Keeps existing ledger & daily_paper.yml intact
+LEDGER_FILE = "ORVWB_v6_Elite_Ledger.csv"
+SCREENER_FILE = "ORVWB_Screener_Ranked.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
-
-LOOKBACK_DAYS = 35          # ~24 trading days for 20-day 09:30 RVOL baseline (under 60d 5m cap)
-NIFTY_LOOKBACK_DAYS = 10    # Warmup window for Nifty 50 5m EMA20
-TOP_N_RVOL = 9              # Select Top 9 stocks by 09:30 RVOL each day
-MIN_RVOL_0930 = 1.25        # Minimum 09:15-09:25 relative volume to qualify
+LOOKBACK_DAYS = 99
 MIN_SHARE_PRICE = 100.0
-ENTRY_CUTOFF_TIME = "10:15" # v7 Upgrade: Prime opening window only (eliminates 10:20-11:10 bleed)
-USE_NIFTY_REGIME = True     # v7 Upgrade: LONG only if Nifty > EMA20 & Day Open; SHORT only if < both
-YF_BATCH_SIZE = 45          # Batch size for yfinance 5m scan
-SLEEP_SEC = 1.2             # Spacing for the 9 SmartAPI calls (~12s total)
+MAX_SHARE_PRICE = 15000.0  # Ensures >= 3 shares on ₹50k for a valid 35/65 TP1 split
+MAX_SPLIT_GAP = 0.25       # Guard against unadjusted corporate-action / split jumps
 
-# Immutable Paper-Trading Window Start Date (locks all closed paper trades since this date)
+# Immutable Paper-Trading Window Start Date (prevents survivorship & lookahead bias across screener rotations)
 PAPER_TRADE_START_DATE = "2026-11-10"
 
-# Realistic Friction & Capital Settings
+# Master Switch: Keep False during shadow-live curiosity paper trading!
+LIVE_ORDER_EXECUTION = False
+
+# Realistic Friction & Capital Settings (2026 NSE CAS & Angel One MIS Compliant)
 CAPITAL_PER_TRADE = 100000.0
 LIVE_START_CAPITAL_1X = 50000.0
 MAX_DAILY_TRADES_CAP = 1
+MAX_WATCHLIST_STOCKS = 10
+MIN_SCREENER_STOCKS = 5     # Lowered from 8 -> 5 so choppy months still use passing NSE screener leaders
 SLIPPAGE_PER_SIDE = 0.0005  # 0.05% per side = 0.10% round-trip slippage
+POLL_DELAY_SECONDS = 15     # Wait 15s after each 5m candle close so Angel One finalizes OHLCV
+EOD_EXIT_BAR_HHMM = "14:55" # 14:55 5m bar closes at 15:00 IST (ahead of Angel One 3:05-3:10 PM CAS cutoff)
+
+# Fallback Institutional Portfolio (NSE-only, ordered strongest-first; capped to MAX_WATCHLIST_STOCKS)
+DEFAULT_WATCHLIST = [
+    {"symbol": "POLICYBZR", "exchange": "NSE", "token": None},
+    {"symbol": "MCX", "exchange": "NSE", "token": None},
+    {"symbol": "JINDALSTEL", "exchange": "NSE", "token": None},
+    {"symbol": "VEDL", "exchange": "NSE", "token": None},
+    {"symbol": "LAURUSLABS", "exchange": "NSE", "token": None},
+    {"symbol": "SHRIRAMFIN", "exchange": "NSE", "token": None},
+    {"symbol": "HDFCAMC", "exchange": "NSE", "token": None},
+    {"symbol": "BHARTIARTL", "exchange": "NSE", "token": None},
+    {"symbol": "CDSL", "exchange": "NSE", "token": None},
+    {"symbol": "TRENT", "exchange": "NSE", "token": None},
+]
+
+
+def load_dynamic_watchlist(
+    default_list: list, min_stocks: int = MIN_SCREENER_STOCKS, max_stocks: int = MAX_WATCHLIST_STOCKS
+) -> tuple:
+    fallback = default_list[:max_stocks]
+    fallback_label = f"Fallback Default ({len(fallback)} NSE)"
+    if not os.path.exists(SCREENER_FILE):
+        return fallback, fallback_label
+    try:
+        scr = pd.read_csv(SCREENER_FILE)
+        if scr.empty or "Quality_Gate" not in scr.columns:
+            return fallback, fallback_label
+
+        sort_cols = [c for c in ("Composite_Score_INR", "Profit_Factor", "Recent_45d_PnL_INR") if c in scr.columns]
+        if not sort_cols:
+            sort_cols = ["Profit_Factor"]
+
+        passed = (
+            scr[
+                (scr["Quality_Gate"] == "PASS")
+                & (scr["Profit_Factor"] >= 1.50)
+                & (scr["Win_Rate_Pct"] >= 52.5)
+                & (scr["Recent_45d_PnL_INR"] > 0)
+                & (scr["Recent_30d_PnL_INR"] >= 0)
+                & (scr["Ticker"].astype(str).str.endswith(".NSE"))
+                & (~scr["Ticker"].astype(str).str.startswith("IDEA."))
+            ]
+            .sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+            .head(max_stocks)
+        )
+
+        if len(passed) < min_stocks:
+            print(f"⚠️ Screener has only {len(passed)} passing NSE stocks (< {min_stocks}). Using fallback watchlist.")
+            return fallback, f"Fallback Default ({len(fallback)} NSE; screener had {len(passed)}/{min_stocks})"
+
+        dynamic_list = []
+        for ticker_str in passed["Ticker"].astype(str):
+            if "." in ticker_str:
+                sym, exch = ticker_str.split(".", 1)
+                dynamic_list.append({"symbol": sym.strip(), "exchange": exch.strip(), "token": None})
+
+        if len(dynamic_list) >= min_stocks:
+            return dynamic_list, f"Screener CSV ({len(dynamic_list)} NSE)"
+        return fallback, fallback_label
+    except Exception as e:
+        print(f"⚠️ Error loading dynamic watchlist ({e}). Using fallback watchlist.")
+        return fallback, fallback_label
+
+
+WATCHLIST, WATCHLIST_SOURCE = load_dynamic_watchlist(DEFAULT_WATCHLIST)
+WATCHLIST_RANK = {
+    f"{item['symbol']}.{item['exchange']}": idx for idx, item in enumerate(WATCHLIST)
+}
+
+PSU_GRINDERS = ["SBIN", "BANKBARODA", "PNB", "CANBK", "NTPC", "POWERGRID", "COALINDIA"]
 
 CONVICTION_CAP_MAP = {0: 70000.0, 1: 85000.0, 2: 115000.0, 3: 135000.0}
 CONVICTION_LABEL_MAP = {
@@ -50,40 +121,52 @@ TIER_PRIORITY_MAP = {
 }
 
 
-# ==============================================================================
-# 2. EXACT ANGEL ONE INTRADAY CHARGES & SLIPPAGE (v7: FIXED 3-ORDER ACCOUNTING)
-# ==============================================================================
 def calculate_angel_one_charges(
-    buy_val: float,
-    sell_val: float,
-    exchange: str = "NSE",
-    orders: int = 2,
-    side: str = "LONG",
+    entry_val: float, exit_val: float, side: str = "LONG", exchange: str = "NSE", orders: int = 2
 ) -> float:
-    turnover = buy_val + sell_val
+    """
+    Exact 2026 Angel One Equity Intraday (MIS) Charges (rounded statutory billing):
+    - Brokerage: lower of ₹20 or 0.1% per executed order (min ₹5/order)
+      (when orders == 3, splits the EXIT side 35%/65% for both LONG and SHORT)
+    - STT: 0.025% on sell side only, rounded to nearest rupee
+    - Exchange Txn: NSE 0.00307%, BSE 0.00375% on total turnover
+    - SEBI: 0.0001% (₹10/Cr) on total turnover
+    - Stamp Duty: 0.003% on buy side only, rounded to nearest rupee
+    - GST: 18% on (Brokerage + Exchange Txn + SEBI)
+    """
+    turnover = entry_val + exit_val
     if turnover <= 0:
         return 0.0
 
+    b_entry = max(5.0, min(20.0, entry_val * 0.001))
     if orders == 3:
-        entry_val = buy_val if side == "LONG" else sell_val
-        exit_val = sell_val if side == "LONG" else buy_val
-        b1 = max(5.0, min(20.0, entry_val * 0.001))
-        b2 = max(5.0, min(20.0, (exit_val * 0.35) * 0.001))
-        b3 = max(5.0, min(20.0, (exit_val * 0.65) * 0.001))
-        brokerage = b1 + b2 + b3
+        b_ex1 = max(5.0, min(20.0, (exit_val * 0.35) * 0.001))
+        b_ex2 = max(5.0, min(20.0, (exit_val * 0.65) * 0.001))
+        brokerage = b_entry + b_ex1 + b_ex2
     else:
-        b1 = max(5.0, min(20.0, buy_val * 0.001))
-        b2 = max(5.0, min(20.0, sell_val * 0.001))
-        brokerage = b1 + b2
+        b_exit = max(5.0, min(20.0, exit_val * 0.001))
+        brokerage = b_entry + b_exit
 
-    stt = sell_val * 0.00025
+    buy_val = entry_val if side == "LONG" else exit_val
+    sell_val = exit_val if side == "LONG" else entry_val
+
+    stt = float(round(sell_val * 0.00025))
     exch_rate = 0.0000307 if exchange == "NSE" else 0.0000375
     exch_txn = turnover * exch_rate
     sebi = turnover * 0.000001
-    stamp = buy_val * 0.00003
+    stamp = float(round(buy_val * 0.00003))
     gst = 0.18 * (brokerage + exch_txn + sebi)
 
-    return brokerage + stt + exch_txn + sebi + stamp + gst
+    return float(brokerage + stt + exch_txn + sebi + stamp + gst)
+
+
+def infer_order_count(engine: str, status: str) -> int:
+    """Accurately infers 2 vs 3 executed orders (fixes TP1+EOD undercharge & Engine B overcharge)."""
+    s = str(status)
+    is_eng_a = "Engine A" in str(engine)
+    if is_eng_a and ("TP1" in s or "Full TP2" in s):
+        return 3
+    return 2
 
 
 def compute_real_trade_pnl(
@@ -93,7 +176,8 @@ def compute_real_trade_pnl(
     exchange: str,
     status: str,
     capital: float,
-    tp1_hit: bool = False,
+    engine: str = "Engine A (35/65)",
+    orders: int | None = None,
 ) -> float:
     qty = int(capital // entry_price)
     if qty < 1:
@@ -101,214 +185,58 @@ def compute_real_trade_pnl(
 
     entry_val = qty * entry_price
     gross_pnl = per_share_gross * qty
-    exit_val = (entry_val + gross_pnl) if side == "LONG" else (entry_val - gross_pnl)
-    buy_val = entry_val if side == "LONG" else exit_val
-    sell_val = exit_val if side == "LONG" else entry_val
+    exit_val = max(0.0, (entry_val + gross_pnl) if side == "LONG" else (entry_val - gross_pnl))
 
-    is_three_orders = bool(tp1_hit) or ("TP1" in str(status)) or ("TP2" in str(status))
-    orders = 3 if is_three_orders else 2
-    charges = calculate_angel_one_charges(buy_val, sell_val, exchange, orders=orders, side=side)
-    slippage = (buy_val + sell_val) * SLIPPAGE_PER_SIDE
+    n_orders = orders if orders is not None else infer_order_count(engine, status)
+    charges = calculate_angel_one_charges(entry_val, exit_val, side=side, exchange=exchange, orders=n_orders)
+    slippage = (entry_val + exit_val) * SLIPPAGE_PER_SIDE
     return round(gross_pnl - charges - slippage, 2)
 
 
-# ==============================================================================
-# 3. UNIVERSE BUILDER, NIFTY 5M REGIME, YFINANCE RVOL SCANNER & SMARTAPI FETCHER
-# ==============================================================================
-def load_token_map() -> pd.DataFrame:
-    urls = [
-        "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
-        "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
-    ]
-    for url in urls:
-        for attempt in range(3):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=60) as response:
-                    return pd.DataFrame(json.loads(response.read().decode()))
-            except Exception as e:
-                print(f"ScripMaster download attempt {attempt + 1} failed: {e}")
-                time.sleep(3)
-    raise RuntimeError("Failed to download OpenAPIScripMaster.json")
+def merge_ledger_with_paper_lock(
+    new_df: pd.DataFrame, active_tickers: set, today_str: str
+) -> pd.DataFrame:
+    if not os.path.exists(LEDGER_FILE):
+        return new_df.copy()
+
+    old_df = pd.read_csv(LEDGER_FILE)
+    if old_df.empty:
+        return new_df.copy()
+
+    for col in ("Base_1L_PnL", "Net_PnL_50k_1x", "Net_PnL_Max1_50k", "Conviction", "Orders"):
+        if col not in old_df.columns:
+            old_df[col] = np.nan
+
+    old_dates = old_df["Date"].astype(str)
+    old_is_open = old_df["Status"].astype(str).str.startswith("OPEN")
+    open_dates = set(old_dates[old_is_open])
+
+    is_locked_paper = (old_dates >= PAPER_TRADE_START_DATE) & (old_dates != today_str) & (~old_is_open)
+    is_active_backtest = (old_dates < PAPER_TRADE_START_DATE) & (old_df["Ticker"].isin(active_tickers))
+    kept_old = old_df[is_locked_paper | is_active_backtest].copy()
+
+    has_locked_paper = (old_dates >= PAPER_TRADE_START_DATE).any()
+    if has_locked_paper and not new_df.empty:
+        new_dates = new_df["Date"].astype(str)
+        allowed_new = (
+            (new_dates < PAPER_TRADE_START_DATE)
+            | (new_dates == today_str)
+            | (new_dates.isin(open_dates))
+        )
+        filtered_new = new_df[allowed_new].copy()
+    else:
+        filtered_new = new_df.copy()
+
+    combined_df = pd.concat([kept_old, filtered_new], ignore_index=True)
+    combined_df.drop_duplicates(subset=["Date", "Ticker", "Side", "Entry_Time"], keep="last", inplace=True)
+    return combined_df
 
 
-def build_nse_fno_universe(scrip_df: pd.DataFrame) -> list:
-    nfo_futs = scrip_df[
-        (scrip_df["exch_seg"] == "NFO") & (scrip_df["instrumenttype"] == "FUTSTK")
-    ]
-    fno_names = sorted(set(nfo_futs["name"].dropna().astype(str).str.strip()))
-
-    nse_eq = scrip_df[
-        (scrip_df["exch_seg"] == "NSE") & (scrip_df["symbol"].astype(str).str.endswith("-EQ"))
-    ]
-    eq_token_map = dict(zip(nse_eq["symbol"].astype(str), nse_eq["token"].astype(str)))
-
-    universe = []
-    for sym in fno_names:
-        # v7 Fix: Exclude illiquid IDEA and NSE mock/test tickers (e.g., 011NSETEST..181NSETEST)
-        if sym in ("IDEA",) or "NSETEST" in sym.upper():
-            continue
-        tok = eq_token_map.get(f"{sym}-EQ")
-        if tok:
-            universe.append({"symbol": sym, "exchange": "NSE", "token": tok})
-
-    print(f"Auto-discovered {len(universe)} active NSE F&O cash equities (Full A-Z, NSETEST filtered).")
-    return universe
-
-
-def fetch_nifty_5m_today(today_str: str) -> tuple:
-    """
-    Fetches Nifty 50 (^NSEI) 5m bars via yfinance for intraday regime gating.
-    Returns (nifty_today_df, regime_summary_str).
-    """
-    start_dt = (datetime.now(IST) - timedelta(days=NIFTY_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    try:
-        raw = yf.download("^NSEI", start=start_dt, interval="5m", auto_adjust=False, progress=False)
-        if raw is None or raw.empty:
-            return pd.DataFrame(), "Unavailable (unfiltered fallback)"
-
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-
-        df = raw[["Open", "High", "Low", "Close"]].dropna().copy()
-        if df.index.tz is None:
-            df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
-        else:
-            df.index = df.index.tz_convert("Asia/Kolkata")
-
-        df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-        df["Date_str"] = df.index.strftime("%Y-%m-%d")
-        df["Time_str"] = df.index.strftime("%H:%M")
-        df["Day_Open"] = df.groupby("Date_str")["Open"].transform("first")
-        df["Nifty_Bull"] = (df["Close"] > df["EMA20"]) & (df["Close"] > df["Day_Open"])
-        df["Nifty_Bear"] = (df["Close"] < df["EMA20"]) & (df["Close"] < df["Day_Open"])
-
-        today_df = df[df["Date_str"] == today_str].copy()
-        if today_df.empty:
-            return pd.DataFrame(), "No intraday Nifty bars for today"
-
-        prime_df = today_df[(today_df["Time_str"] >= "09:30") & (today_df["Time_str"] <= ENTRY_CUTOFF_TIME)]
-        if prime_df.empty:
-            return today_df, "Pre-09:30 (awaiting prime window)"
-
-        bull_n = int(prime_df["Nifty_Bull"].sum())
-        bear_n = int(prime_df["Nifty_Bear"].sum())
-        tot_n = len(prime_df)
-        neut_n = tot_n - bull_n - bear_n
-        last_row = prime_df.iloc[-1]
-        last_tag = "BULL" if bool(last_row["Nifty_Bull"]) else ("BEAR" if bool(last_row["Nifty_Bear"]) else "NEUTRAL")
-        summary = f"Prime 09:30-{ENTRY_CUTOFF_TIME} -> Bull {bull_n}/{tot_n}, Bear {bear_n}/{tot_n}, Neut {neut_n}/{tot_n} (Last: {last_tag})"
-        print(f"Nifty 5m Regime ({today_str}): {summary}")
-        return today_df, summary
-    except Exception as e:
-        print(f"[Warn] Nifty 5m fetch failed: {e}")
-        return pd.DataFrame(), "Unavailable (unfiltered fallback)"
-
-
-def compute_today_rvol(df: pd.DataFrame, today_str: str) -> tuple:
-    """
-    Returns (today_rvol, open_price) using strictly prior 20-day average 09:15-09:25 volume.
-    """
-    or_slice = df.between_time("09:15", "09:25")
-    if or_slice.empty:
-        return np.nan, np.nan
-
-    or_vol_daily = or_slice.groupby(or_slice.index.date)["Volume"].sum()
-    or_vol_daily.index = [str(d) for d in or_vol_daily.index]
-    if today_str not in or_vol_daily.index:
-        return np.nan, np.nan
-
-    prior_vols = or_vol_daily.loc[:today_str].iloc[:-1].tail(20)
-    if len(prior_vols) < 5:
-        return np.nan, np.nan
-
-    avg20 = float(prior_vols.mean())
-    if avg20 <= 0:
-        return np.nan, np.nan
-
-    today_vol = float(or_vol_daily.loc[today_str])
-    today_or_bars = or_slice[or_slice.index.strftime("%Y-%m-%d") == today_str]
-    if len(today_or_bars) < 3:
-        return np.nan, np.nan
-
-    open_price = float(today_or_bars["Close"].iloc[-1])
-    return round(today_vol / avg20, 2), open_price
-
-
-def scan_rvol_yfinance(universe: list, today_str: str) -> tuple:
-    """
-    Fast batch 5m RVOL scan across the full A-Z NSE F&O universe via yfinance (~25s).
-    """
-    start_dt = (datetime.now(IST) - timedelta(days=LOOKBACK_DAYS)).strftime("%Y-%m-%d")
-    qualified = []
-    scanned_cnt = 0
-
-    for i in range(0, len(universe), YF_BATCH_SIZE):
-        batch = universe[i : i + YF_BATCH_SIZE]
-        yf_tickers = [f"{item['symbol']}.NS" for item in batch]
-
-        try:
-            raw = yf.download(
-                yf_tickers,
-                start=start_dt,
-                interval="5m",
-                group_by="ticker",
-                auto_adjust=False,
-                threads=True,
-                progress=False,
-            )
-        except Exception as e:
-            print(f"[Warn] yfinance batch {i}-{i + len(batch)} failed: {e}")
-            continue
-
-        if raw is None or raw.empty:
-            continue
-
-        for item, y_t in zip(batch, yf_tickers):
-            try:
-                if isinstance(raw.columns, pd.MultiIndex):
-                    if y_t not in raw.columns.get_level_values(0):
-                        continue
-                    sub = raw[y_t].copy()
-                else:
-                    sub = raw.copy()
-
-                sub = sub[["Open", "High", "Low", "Close", "Volume"]].dropna()
-                if sub.empty:
-                    continue
-
-                if sub.index.tz is None:
-                    sub.index = sub.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
-                else:
-                    sub.index = sub.index.tz_convert("Asia/Kolkata")
-
-                scanned_cnt += 1
-                rvol_val, open_px = compute_today_rvol(sub, today_str)
-                if not np.isnan(rvol_val) and open_px >= MIN_SHARE_PRICE and rvol_val >= MIN_RVOL_0930:
-                    qualified.append({
-                        "symbol": item["symbol"],
-                        "exchange": item["exchange"],
-                        "token": item["token"],
-                        "rvol": rvol_val,
-                    })
-            except Exception:
-                continue
-
-        print(f"  Batch {min(i + YF_BATCH_SIZE, len(universe))}/{len(universe)} scanned | {len(qualified)} qualified")
-        time.sleep(0.4)
-
-    qualified.sort(key=lambda x: x["rvol"], reverse=True)
-    return qualified, scanned_cnt
-
-
-def get_angel_session() -> SmartConnect:
-    api_key = (os.environ.get("ANGEL_API_KEY") or os.environ.get("ANGEL_HIST_API_KEY") or "").strip()
+def get_angel_session():
+    api_key = os.environ["ANGEL_API_KEY"].strip()
     client_code = os.environ["ANGEL_CLIENT_CODE"].strip()
     pin = os.environ["ANGEL_PIN"].strip()
     totp_secret = os.environ["ANGEL_TOTP_SECRET"].strip().replace(" ", "")
-
-    if not api_key:
-        raise RuntimeError("Missing ANGEL_API_KEY / ANGEL_HIST_API_KEY secret.")
 
     for attempt in range(4):
         try:
@@ -316,7 +244,6 @@ def get_angel_session() -> SmartConnect:
             totp = pyotp.TOTP(totp_secret).now()
             data = smart_api.generateSession(client_code, pin, totp)
             if data and data.get("status"):
-                print(f"SmartAPI login successful for {client_code}.")
                 return smart_api
             print(f"Login attempt {attempt + 1} failed: {data}. Retrying in 5s...")
         except Exception as e:
@@ -325,45 +252,124 @@ def get_angel_session() -> SmartConnect:
     raise RuntimeError("Angel One Login Failed after 4 attempts.")
 
 
-def fetch_5m_candles_single(smart_api: SmartConnect, exchange: str, token: str, days_back: int = LOOKBACK_DAYS) -> pd.DataFrame:
-    now_ist = datetime.now(IST)
-    from_dt = now_ist - timedelta(days=days_back)
-    params = {
-        "exchange": exchange,
-        "symboltoken": str(token),
-        "interval": "FIVE_MINUTE",
-        "fromdate": from_dt.strftime("%Y-%m-%d 09:15"),
-        "todate": now_ist.strftime("%Y-%m-%d 15:30"),
-    }
-    for attempt in range(4):
+def load_token_map() -> pd.DataFrame:
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    for attempt in range(3):
         try:
-            time.sleep(SLEEP_SEC + attempt * 2.0)
-            res = smart_api.getCandleData(params)
-            if res and res.get("status") and res.get("data"):
-                df = pd.DataFrame(
-                    res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"]
-                )
-                df["Timestamp"] = pd.to_datetime(df["Timestamp"])
-                for col in ("Open", "High", "Low", "Close", "Volume"):
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-                df = df.drop_duplicates(subset=["Timestamp"], keep="last")
-                df = df.sort_values("Timestamp")
-                df = df.set_index("Timestamp")
-                return df
-            elif res and res.get("errorCode") in ("AB1004", "AB2001", "AB1021"):
-                time.sleep(4.0 + attempt * 2.0)
-            else:
-                time.sleep(1.5)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as response:
+                scrip_list = json.loads(response.read().decode())
+            return pd.DataFrame(scrip_list)
         except Exception as e:
-            print(f"[Warn] SmartAPI fetch try {attempt + 1} for token {token}: {e}")
-            time.sleep(4.0)
-    return pd.DataFrame()
+            print(f"ScripMaster download attempt {attempt + 1} failed: {e}")
+            time.sleep(3)
+    raise RuntimeError("Failed to download OpenAPIScripMaster.json")
 
 
-# ==============================================================================
-# 4. ORVWB v7 (ENGINE A + PRIME 10:15 + NIFTY 5M REGIME) TODAY SIMULATOR
-# ==============================================================================
+def resolve_token(scrip_df: pd.DataFrame, item: dict) -> str:
+    if item.get("token"):
+        return str(item["token"])
+    sym = item["symbol"]
+    exch = item["exchange"]
+    if exch == "NSE":
+        sub = scrip_df[(scrip_df["exch_seg"] == "NSE") & (scrip_df["symbol"] == f"{sym}-EQ")]
+    else:
+        sub = scrip_df[
+            (scrip_df["exch_seg"] == "BSE")
+            & ((scrip_df["name"] == sym) | (scrip_df["symbol"] == sym))
+        ]
+    if sub.empty:
+        return ""
+    return str(sub.iloc[0]["token"])
+
+
+def _extract_error_code(res: dict) -> str:
+    if not isinstance(res, dict):
+        return ""
+    return str(res.get("errorcode") or res.get("errorCode") or "").upper()
+
+
+def drop_unclosed_5m_bars(df: pd.DataFrame, now_ist: datetime | None = None) -> pd.DataFrame:
+    """Drops any forming 5m candle whose close time (ts + 5 min) > now_ist (fixes phantom trades)."""
+    if df.empty:
+        return df
+    ref_now = (now_ist or datetime.now(IST)).replace(tzinfo=None)
+    idx = df.index
+    if idx.tz is not None:
+        idx = idx.tz_convert(IST).tz_localize(None)
+        df = df.copy()
+        df.index = idx
+    return df[df.index + pd.Timedelta(minutes=5) <= ref_now]
+
+
+def fetch_5m_candles(
+    smart_api,
+    exchange: str,
+    token: str,
+    days_back: int = LOOKBACK_DAYS,
+    drop_unclosed: bool = True,
+) -> pd.DataFrame:
+    """
+    SmartAPI FIVE_MINUTE fetcher: 99d fits inside SmartAPI's 100-day single-request cap
+    (halves API calls) with lowercase errorcode + AB1021 backoff.
+    """
+    now_ist = datetime.now(IST)
+    frames = []
+    chunks = [(days_back, 0)] if days_back <= 100 else [(days_back, 95), (95, 0)]
+    base_sleep = 1.0 if days_back <= 15 else 1.35
+
+    for start_d, end_d in chunks:
+        from_dt = now_ist - timedelta(days=start_d)
+        to_dt = now_ist - timedelta(days=end_d)
+        params = {
+            "exchange": exchange,
+            "symboltoken": token,
+            "interval": "FIVE_MINUTE",
+            "fromdate": from_dt.strftime("%Y-%m-%d 09:15"),
+            "todate": to_dt.strftime("%Y-%m-%d 15:30"),
+        }
+        for attempt in range(5):
+            try:
+                time.sleep(base_sleep + attempt * 1.2)
+                res = smart_api.getCandleData(params)
+                if res and res.get("status") and res.get("data"):
+                    chunk_df = pd.DataFrame(
+                        res["data"], columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"]
+                    )
+                    frames.append(chunk_df)
+                    break
+                err_code = _extract_error_code(res)
+                if err_code in ("AB1004", "AB1010", "AB1021", "AB2001"):
+                    time.sleep(3.5 + attempt * 2.0)
+                else:
+                    time.sleep(1.5)
+            except Exception:
+                time.sleep(2.5)
+
+    if not frames:
+        return pd.DataFrame()
+
+    df = pd.concat(frames, ignore_index=True)
+    df["Timestamp"] = pd.to_datetime(df["Timestamp"])
+    if df["Timestamp"].dt.tz is not None:
+        df["Timestamp"] = df["Timestamp"].dt.tz_convert(IST).dt.tz_localize(None)
+    df.drop_duplicates(subset=["Timestamp"], keep="last", inplace=True)
+    df.sort_values("Timestamp", inplace=True)
+    df.set_index("Timestamp", inplace=True)
+
+    for col in ("Open", "High", "Low", "Close", "Volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
+    df = df[(df["Open"] > 0) & (df["Close"] > 0) & (df["High"] >= df["Low"])]
+    df = df.between_time("09:15", "15:25")
+
+    if drop_unclosed:
+        df = drop_unclosed_5m_bars(df, now_ist=now_ist)
+    return df
+
+
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Preserves original ORVWB v6 indicator math for authentic legacy curiosity testing."""
     df = df.copy()
     high_low = df["High"] - df["Low"]
     high_close = (df["High"] - df["Close"].shift(1)).abs()
@@ -382,281 +388,350 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def simulate_today_orvwb(
-    df: pd.DataFrame,
-    nifty_day: pd.DataFrame,
-    symbol: str,
-    exchange: str,
-    today_str: str,
-    rvol_val: float,
-) -> list:
+def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str) -> list:
+    if df.empty:
+        return []
     df = compute_indicators(df)
-    day_df = df[df.index.strftime("%Y-%m-%d") == today_str]
-    if day_df.empty:
-        return []
+    use_eng_a = not any(psu in symbol.upper() for psu in PSU_GRINDERS)
+    engine_name = "Engine A (35/65)" if use_eng_a else "Engine B (2.5R Run)"
+    trades = []
+    prev_day_close = None
 
-    or_bars = day_df.between_time("09:15", "09:25")
-    if len(or_bars) < 3:
-        return []
+    for trade_date, day_df in df.groupby("Date"):
+        day_open = float(day_df["Open"].iloc[0])
+        day_last = float(day_df["Close"].iloc[-1])
 
-    or_high = float(or_bars["High"].max())
-    or_low = float(or_bars["Low"].min())
-    or_mid = (or_high + or_low) * 0.5
-    or_width = or_high - or_low
+        if prev_day_close is not None and prev_day_close > 0:
+            if abs(day_open / prev_day_close - 1.0) > MAX_SPLIT_GAP:
+                prev_day_close = day_last
+                continue
+        prev_day_close = day_last
 
-    active_bars = day_df.between_time("09:30", "15:15")
-    if len(active_bars) < 1:
-        return []
-
-    pos = 0
-    entry_price = active_stop = tp1_price = tp2_price = init_risk = 0.0
-    tp1_hit = False
-    entry_time = None
-    realized_r = 0.0
-    rem_weight = 1.0
-    exit_reason = ""
-    exit_price = 0.0
-    last_close = 0.0
-
-    for ts, row in active_bars.iterrows():
-        t_str = ts.strftime("%H:%M")
-        c, h, l, o, v = (
-            float(row["Close"]), float(row["High"]), float(row["Low"]),
-            float(row["Open"]), float(row["Volume"]),
-        )
-        atr, vwap, ema20, avg_vol = (
-            float(row["ATR"]), float(row["VWAP"]), float(row["EMA20"]), float(row["AVG_VOL"])
-        )
-        last_close = c
-
-        if np.isnan(atr) or np.isnan(avg_vol) or atr <= 0:
+        or_bars = day_df.between_time("09:15", "09:25")
+        if len(or_bars) < 3:
             continue
 
-        if pos != 0:
-            if pos == 1:
-                if l <= active_stop:
-                    realized_r += rem_weight * ((active_stop - entry_price) / init_risk)
-                    exit_price = active_stop
-                    exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
-                    pos = 0
-                    break
-                if not tp1_hit and h >= tp1_price:
-                    realized_r += 0.35 * 1.0
-                    rem_weight = 0.65
-                    active_stop = entry_price + (0.15 * init_risk)
-                    tp1_hit = True
-                if h >= tp2_price:
-                    realized_r += rem_weight * 2.5
-                    exit_price = tp2_price
-                    exit_reason = "Full TP2 (+2.5R)"
-                    pos = 0
-                    break
-            elif pos == -1:
-                if h >= active_stop:
-                    realized_r += rem_weight * ((entry_price - active_stop) / init_risk)
-                    exit_price = active_stop
-                    exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
-                    pos = 0
-                    break
-                if not tp1_hit and l <= tp1_price:
-                    realized_r += 0.35 * 1.0
-                    rem_weight = 0.65
-                    active_stop = entry_price - (0.15 * init_risk)
-                    tp1_hit = True
-                if l <= tp2_price:
-                    realized_r += rem_weight * 2.5
-                    exit_price = tp2_price
-                    exit_reason = "Full TP2 (-2.5R)"
-                    pos = 0
-                    break
+        or_high = float(or_bars["High"].max())
+        or_low = float(or_bars["Low"].min())
+        or_mid = (or_high + or_low) * 0.5
+        or_width = or_high - or_low
 
-            if t_str >= "15:10":
-                move = (c - entry_price) if pos == 1 else (entry_price - c)
-                realized_r += rem_weight * (move / init_risk)
-                exit_price = c
-                exit_reason = "TP1 + 15:15 EOD" if tp1_hit else "15:15 EOD Square-Off"
-                pos = 0
-                break
+        entry_end = "11:10" if use_eng_a else "11:25"
+        active_bars = day_df.between_time("09:30", EOD_EXIT_BAR_HHMM)
+        if len(active_bars) < 1:
+            continue
 
-        # v7 Upgrade: Prime 09:30-10:15 entry window + Nifty 5m Regime alignment
-        if pos == 0 and entry_time is None and t_str <= ENTRY_CUTOFF_TIME:
-            if c < MIN_SHARE_PRICE:
+        pos = 0
+        entry_price = active_stop = tp1_price = tp2_price = init_risk = 0.0
+        tp1_hit = False
+        entry_time = None
+        realized_r = 0.0
+        rem_weight = 1.0
+        exit_reason = ""
+        exit_price = 0.0
+        last_close = 0.0
+        orders_used = 2
+
+        for ts, row in active_bars.iterrows():
+            t_str = ts.strftime("%H:%M")
+            c, h, l, o, v = (
+                float(row["Close"]),
+                float(row["High"]),
+                float(row["Low"]),
+                float(row["Open"]),
+                float(row["Volume"]),
+            )
+            atr, vwap, ema20, avg_vol = (
+                float(row["ATR"]),
+                float(row["VWAP"]),
+                float(row["EMA20"]),
+                float(row["AVG_VOL"]),
+            )
+            last_close = c
+
+            if np.isnan(atr) or np.isnan(avg_vol) or atr <= 0:
                 continue
 
-            n_bull = True
-            n_bear = True
-            if USE_NIFTY_REGIME and nifty_day is not None and not nifty_day.empty:
-                n_prior = nifty_day[nifty_day["Time_str"] <= t_str]
-                if not n_prior.empty:
-                    n_bull = bool(n_prior["Nifty_Bull"].iloc[-1])
-                    n_bear = bool(n_prior["Nifty_Bear"].iloc[-1])
+            if pos != 0:
+                if pos == 1:
+                    if o <= active_stop or l <= active_stop:
+                        fill_px = o if o <= active_stop else active_stop
+                        realized_r += rem_weight * ((fill_px - entry_price) / init_risk)
+                        exit_price = fill_px
+                        exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
+                        orders_used = 3 if tp1_hit else 2
+                        pos = 0
+                        break
+                    if use_eng_a and not tp1_hit and h >= tp1_price:
+                        realized_r += 0.35 * 1.0
+                        rem_weight = 0.65
+                        active_stop = entry_price + (0.15 * init_risk)
+                        tp1_hit = True
+                    if h >= tp2_price:
+                        realized_r += rem_weight * 2.5
+                        exit_price = tp2_price
+                        exit_reason = "Full TP2 (+2.5R)"
+                        orders_used = 3 if (use_eng_a and tp1_hit) else 2
+                        pos = 0
+                        break
+                elif pos == -1:
+                    if o >= active_stop or h >= active_stop:
+                        fill_px = o if o >= active_stop else active_stop
+                        realized_r += rem_weight * ((entry_price - fill_px) / init_risk)
+                        exit_price = fill_px
+                        exit_reason = "TP1 + BE Shield" if tp1_hit else "Stop Loss"
+                        orders_used = 3 if tp1_hit else 2
+                        pos = 0
+                        break
+                    if use_eng_a and not tp1_hit and l <= tp1_price:
+                        realized_r += 0.35 * 1.0
+                        rem_weight = 0.65
+                        active_stop = entry_price - (0.15 * init_risk)
+                        tp1_hit = True
+                    if l <= tp2_price:
+                        realized_r += rem_weight * 2.5
+                        exit_price = tp2_price
+                        exit_reason = "Full TP2 (-2.5R)"
+                        orders_used = 3 if (use_eng_a and tp1_hit) else 2
+                        pos = 0
+                        break
 
-            bar_range = max(h - l, 0.05)
-            body_pct = abs(c - o) / bar_range
-            or_valid = 0 < or_width <= (3.4 * atr)
-            has_vol = v >= (1.10 * avg_vol)
-            strong_body = body_pct >= 0.45
-            bull_top = ((h - c) / bar_range) <= 0.35
-            bear_bot = ((c - l) / bar_range) <= 0.35
+                if t_str >= EOD_EXIT_BAR_HHMM:
+                    move = (c - entry_price) if pos == 1 else (entry_price - c)
+                    realized_r += rem_weight * (move / init_risk)
+                    exit_price = c
+                    exit_reason = "TP1 + 15:00 EOD" if tp1_hit else "15:00 EOD Square-Off"
+                    orders_used = 3 if tp1_hit else 2
+                    pos = 0
+                    break
 
-            long_sig = (
-                or_valid and has_vol and strong_body and bull_top
-                and (c > or_high) and (c > vwap) and (c > ema20)
-                and n_bull
+            if pos == 0 and entry_time is None and t_str <= entry_end:
+                if c < MIN_SHARE_PRICE or c > MAX_SHARE_PRICE:
+                    continue
+
+                bar_range = max(h - l, 0.05)
+                body_pct = abs(c - o) / bar_range
+
+                if use_eng_a:
+                    or_valid = 0 < or_width <= (3.4 * atr)
+                    has_vol = v >= (1.10 * avg_vol)
+                    strong_body = body_pct >= 0.45
+                    bull_top = ((h - c) / bar_range) <= 0.35
+                    bear_bot = ((c - l) / bar_range) <= 0.35
+
+                    long_sig = (
+                        or_valid and has_vol and strong_body and bull_top
+                        and (c > or_high) and (c > vwap) and (c > ema20)
+                    )
+                    short_sig = (
+                        or_valid and has_vol and strong_body and bear_bot
+                        and (c < or_low) and (c < vwap) and (c < ema20)
+                    )
+                else:
+                    has_vol = v > (1.20 * avg_vol)
+                    long_sig = has_vol and (c > or_high) and (c > vwap)
+                    short_sig = has_vol and (c < or_low) and (c < vwap)
+
+                if long_sig:
+                    pos = 1
+                    entry_time = t_str
+                    entry_price = c
+                    raw_sl = min(or_mid - 0.75 * atr, l - 0.30 * atr)
+                    active_stop = min(raw_sl, entry_price - 0.75 * atr) if use_eng_a else (or_low - 1.0 * atr)
+                    init_risk = max(entry_price - active_stop, 0.05)
+                    tp1_price = entry_price + 1.0 * init_risk
+                    tp2_price = entry_price + 2.5 * init_risk
+                elif short_sig:
+                    pos = -1
+                    entry_time = t_str
+                    entry_price = c
+                    raw_sl = max(or_mid + 0.75 * atr, h + 0.30 * atr)
+                    active_stop = max(raw_sl, entry_price + 0.75 * atr) if use_eng_a else (or_high + 1.0 * atr)
+                    init_risk = max(active_stop - entry_price, 0.05)
+                    tp1_price = entry_price - 1.0 * init_risk
+                    tp2_price = entry_price - 2.5 * init_risk
+
+        if entry_time is not None and pos != 0 and exit_reason == "":
+            move = (last_close - entry_price) if pos == 1 else (entry_price - last_close)
+            realized_r += rem_weight * (move / init_risk)
+            exit_price = last_close
+            exit_reason = "OPEN (TP1 Hit, Trailing)" if tp1_hit else "OPEN (Floating)"
+            orders_used = 3 if tp1_hit else 2
+
+        if entry_time is not None and exit_reason != "":
+            side_str = "LONG" if (tp2_price > entry_price) else "SHORT"
+            per_share_gross = realized_r * init_risk
+            base_pnl = compute_real_trade_pnl(
+                entry_price, per_share_gross, side_str, exchange, exit_reason,
+                CAPITAL_PER_TRADE, engine=engine_name, orders=orders_used,
             )
-            short_sig = (
-                or_valid and has_vol and strong_body and bear_bot
-                and (c < or_low) and (c < vwap) and (c < ema20)
-                and n_bear
+            pnl_50k = compute_real_trade_pnl(
+                entry_price, per_share_gross, side_str, exchange, exit_reason,
+                LIVE_START_CAPITAL_1X, engine=engine_name, orders=orders_used,
             )
-
-            if long_sig:
-                pos = 1
-                entry_time = t_str
-                entry_price = c
-                raw_sl = min(or_mid - 0.75 * atr, l - 0.30 * atr)
-                active_stop = min(raw_sl, entry_price - 0.75 * atr)
-                init_risk = max(entry_price - active_stop, 0.05)
-                tp1_price = entry_price + 1.0 * init_risk
-                tp2_price = entry_price + 2.5 * init_risk
-            elif short_sig:
-                pos = -1
-                entry_time = t_str
-                entry_price = c
-                raw_sl = max(or_mid + 0.75 * atr, h + 0.30 * atr)
-                active_stop = max(raw_sl, entry_price + 0.75 * atr)
-                init_risk = max(active_stop - entry_price, 0.05)
-                tp1_price = entry_price - 1.0 * init_risk
-                tp2_price = entry_price - 2.5 * init_risk
-
-    if entry_time is not None and pos != 0 and exit_reason == "":
-        move = (last_close - entry_price) if pos == 1 else (entry_price - last_close)
-        realized_r += rem_weight * (move / init_risk)
-        exit_price = last_close
-        exit_reason = "OPEN (TP1 Hit, Trailing)" if tp1_hit else "OPEN (Floating)"
-
-    if entry_time is None or exit_reason == "":
-        return []
-
-    side_str = "LONG" if (tp2_price > entry_price) else "SHORT"
-    per_share_gross = realized_r * init_risk
-    base_pnl = compute_real_trade_pnl(
-        entry_price, per_share_gross, side_str, exchange, exit_reason, CAPITAL_PER_TRADE, tp1_hit=tp1_hit
-    )
-    pnl_50k = compute_real_trade_pnl(
-        entry_price, per_share_gross, side_str, exchange, exit_reason, LIVE_START_CAPITAL_1X, tp1_hit=tp1_hit
-    )
-    return [{
-        "Date": today_str,
-        "Ticker": f"{symbol}.{exchange}",
-        "Engine": "Engine A v7 (Top9+Nifty+1015)",
-        "Side": side_str,
-        "Entry_Time": entry_time,
-        "RVOL_0930": rvol_val,
-        "Entry_Price": round(entry_price, 2),
-        "Stop_Loss": round(active_stop, 2),
-        "Target_2.5R": round(tp2_price, 2),
-        "Exit_Price": round(exit_price, 2),
-        "Result_R": round(realized_r, 2),
-        "Base_1L_PnL": base_pnl,
-        "Net_PnL_INR": base_pnl,
-        "Net_PnL_50k_1x": pnl_50k,
-        "Net_PnL_Max1_50k": pnl_50k,
-        "Status": exit_reason,
-        "_tp1_hit": tp1_hit,
-    }]
+            trades.append({
+                "Date": str(trade_date),
+                "Ticker": f"{symbol}.{exchange}",
+                "Engine": engine_name,
+                "Side": side_str,
+                "Entry_Time": entry_time,
+                "Entry_Price": round(entry_price, 2),
+                "Stop_Loss": round(active_stop, 2),
+                "Target_2.5R": round(tp2_price, 2),
+                "Exit_Price": round(exit_price, 2),
+                "Result_R": round(realized_r, 4),
+                "Orders": orders_used,
+                "Base_1L_PnL": base_pnl,
+                "Net_PnL_INR": base_pnl,
+                "Net_PnL_50k_1x": pnl_50k,
+                "Net_PnL_Max1_50k": pnl_50k,
+                "Status": exit_reason,
+            })
+    return trades
 
 
-# ==============================================================================
-# 5. LEDGER MERGE (PRESERVES ALL PAST ROWS) & CONVICTION SIZING FOR TODAY
-# ==============================================================================
-def update_ledger_with_today(today_trades: list, today_str: str) -> tuple:
-    if os.path.exists(LEDGER_FILE):
-        old_df = pd.read_csv(LEDGER_FILE)
+def apply_adaptive_conviction_sizing(df: pd.DataFrame, today_str: str = "") -> pd.DataFrame:
+    if df.empty:
+        return df
+
+    df = df.copy().reset_index(drop=True)
+    for legacy_col in ("Net_PnL_20k_1x", "Net_PnL_Max2_50k"):
+        if legacy_col in df.columns:
+            df.drop(columns=[legacy_col], inplace=True)
+
+    if "Orders" not in df.columns:
+        df["Orders"] = [infer_order_count(r["Engine"], r["Status"]) for _, r in df.iterrows()]
     else:
-        old_df = pd.DataFrame()
+        df["Orders"] = df.apply(
+            lambda r: int(r["Orders"]) if pd.notna(r["Orders"]) else infer_order_count(r["Engine"], r["Status"]),
+            axis=1,
+        )
 
-    for col in ("Base_1L_PnL", "Net_PnL_50k_1x", "Net_PnL_Max1_50k", "Conviction", "RVOL_0930"):
-        if not old_df.empty and col not in old_df.columns:
-            old_df[col] = np.nan
+    locked_cols = ["Conviction", "Base_1L_PnL", "Net_PnL_INR", "Net_PnL_50k_1x", "Net_PnL_Max1_50k"]
+    has_all_locked_cols = all(c in df.columns for c in locked_cols)
+    df["_Orig_Idx"] = np.arange(len(df))
 
-    if not old_df.empty:
-        kept_old = old_df[old_df["Date"].astype(str) != today_str].copy()
+    if has_all_locked_cols:
+        dates_s = df["Date"].astype(str)
+        is_open_s = df["Status"].astype(str).str.startswith("OPEN")
+        has_vals = df[locked_cols].notna().all(axis=1)
+        is_frozen = (dates_s >= PAPER_TRADE_START_DATE) & (dates_s != today_str) & (~is_open_s) & has_vals
     else:
-        kept_old = pd.DataFrame()
+        is_frozen = pd.Series(False, index=df.index)
 
-    if not today_trades:
-        if not kept_old.empty:
-            kept_old.to_csv(LEDGER_FILE, index=False)
-        return pd.DataFrame(), kept_old
+    frozen_snapshot = {}
+    if is_frozen.any():
+        for _, r in df[is_frozen].iterrows():
+            key = (str(r["Date"]), str(r["Ticker"]), str(r["Side"]), str(r["Entry_Time"]))
+            frozen_snapshot[key] = {
+                "Conviction": r["Conviction"],
+                "Base_1L_PnL": float(r["Base_1L_PnL"]),
+                "Net_PnL_INR": float(r["Net_PnL_INR"]),
+                "Net_PnL_50k_1x": float(r["Net_PnL_50k_1x"]),
+                "Net_PnL_Max1_50k": float(r["Net_PnL_Max1_50k"]),
+                "_Orig_Idx": int(r["_Orig_Idx"]),
+            }
 
-    today_df = pd.DataFrame(today_trades)
-    today_df = today_df.sort_values(by=["Entry_Time", "Ticker"]).reset_index(drop=True)
+    df = df.sort_values(by=["Date", "Entry_Time", "Ticker"]).reset_index(drop=True)
+    init_risk = (df["Target_2.5R"] - df["Entry_Price"]).abs() / 2.5
+    per_share_gross = df["Result_R"] * init_risk
 
-    scores = []
-    for idx, row in today_df.iterrows():
-        ticker = row["Ticker"]
-        is_prime = int(str(row["Entry_Time"]) <= "10:15")
-
-        if not kept_old.empty:
-            past_t = kept_old[kept_old["Ticker"] == ticker]
-            prior_3_sum = float(past_t["Base_1L_PnL"].tail(3).sum()) if not past_t.empty else 0.0
-            exp_mean_r = float(past_t["Result_R"].mean()) if len(past_t) >= 3 else 0.35
-        else:
-            prior_3_sum = 0.0
-            exp_mean_r = 0.35
-
-        sub = today_df[(today_df["Entry_Time"] <= row["Entry_Time"]) & (today_df.index != idx)]
-        same_s = int((sub["Side"] == row["Side"]).sum())
-        opp_s = int((sub["Side"] != row["Side"]).sum())
-        breadth_adj = 1 if (same_s >= 1 and opp_s == 0) else (-1 if opp_s >= 1 else 0)
-
-        sc = is_prime + int(exp_mean_r >= 0.30) + int(prior_3_sum <= 0.0) + breadth_adj
-        scores.append(int(np.clip(sc, 0, 3)))
-
-    today_df["Conviction"] = [CONVICTION_LABEL_MAP[s] for s in scores]
-
-    init_risk = (today_df["Target_2.5R"] - today_df["Entry_Price"]).abs() / 2.5
-    per_share_gross = today_df["Result_R"] * init_risk
-
-    net_adap, net_50k = [], []
-    for idx, r in today_df.iterrows():
+    base_1l_list = []
+    for idx, r in df.iterrows():
         exch = "BSE" if ".BSE" in str(r["Ticker"]) else "NSE"
-        cap = CONVICTION_CAP_MAP[scores[idx]]
-        tp1_flag = bool(r.get("_tp1_hit", False))
-        net_adap.append(
+        base_1l_list.append(
             compute_real_trade_pnl(
-                float(r["Entry_Price"]), float(per_share_gross.loc[idx]),
-                str(r["Side"]), exch, str(r["Status"]), cap, tp1_hit=tp1_flag,
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]), str(r["Side"]),
+                exch, str(r["Status"]), CAPITAL_PER_TRADE,
+                engine=str(r["Engine"]), orders=int(r["Orders"]),
             )
         )
-        net_50k.append(
+    df["Base_1L_PnL"] = base_1l_list
+
+    prior_3_sum = (
+        df.groupby("Ticker")["Base_1L_PnL"]
+        .transform(lambda x: x.shift(1).rolling(3, min_periods=1).sum())
+        .fillna(0.0)
+    )
+    expanding_mean_r = (
+        df.groupby("Ticker")["Result_R"]
+        .transform(lambda x: x.shift(1).expanding(min_periods=3).mean())
+        .fillna(0.35)
+    )
+    is_prime_time = df["Entry_Time"] <= "10:15"
+
+    same_side_cnt, opp_side_cnt = [], []
+    for idx, row in df.iterrows():
+        sub = df[(df["Date"] == row["Date"]) & (df["Entry_Time"] <= row["Entry_Time"]) & (df.index != idx)]
+        same_side_cnt.append(int((sub["Side"] == row["Side"]).sum()))
+        opp_side_cnt.append(int((sub["Side"] != row["Side"]).sum()))
+
+    same_s = pd.Series(same_side_cnt, index=df.index)
+    opp_s = pd.Series(opp_side_cnt, index=df.index)
+    breadth_adj = np.where((same_s >= 1) & (opp_s == 0), 1, np.where(opp_s >= 1, -1, 0))
+
+    base_scores = (
+        is_prime_time.astype(int)
+        + (expanding_mean_r >= 0.30).astype(int)
+        + (prior_3_sum <= 0.0).astype(int)
+    )
+    scores = (base_scores + breadth_adj).clip(0, 3)
+
+    df["Conviction"] = scores.map(CONVICTION_LABEL_MAP)
+    trade_cap = scores.map(CONVICTION_CAP_MAP)
+
+    net_adap_list, net_50k_list = [], []
+    for idx, r in df.iterrows():
+        exch = "BSE" if ".BSE" in str(r["Ticker"]) else "NSE"
+        net_adap_list.append(
             compute_real_trade_pnl(
-                float(r["Entry_Price"]), float(per_share_gross.loc[idx]),
-                str(r["Side"]), exch, str(r["Status"]), LIVE_START_CAPITAL_1X, tp1_hit=tp1_flag,
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]), str(r["Side"]),
+                exch, str(r["Status"]), float(trade_cap.loc[idx]),
+                engine=str(r["Engine"]), orders=int(r["Orders"]),
+            )
+        )
+        net_50k_list.append(
+            compute_real_trade_pnl(
+                float(r["Entry_Price"]), float(per_share_gross.loc[idx]), str(r["Side"]),
+                exch, str(r["Status"]), LIVE_START_CAPITAL_1X,
+                engine=str(r["Engine"]), orders=int(r["Orders"]),
             )
         )
 
-    today_df["Net_PnL_INR"] = net_adap
-    today_df["Net_PnL_50k_1x"] = net_50k
+    df["Net_PnL_INR"] = net_adap_list
+    df["Net_PnL_50k_1x"] = net_50k_list
 
-    today_df["_Tier_P"] = today_df["Conviction"].map(TIER_PRIORITY_MAP).fillna(9)
-    today_df["_RVOL_D"] = -pd.to_numeric(today_df["RVOL_0930"], errors="coerce").fillna(0.0)
-    today_df = today_df.sort_values(by=["Entry_Time", "_Tier_P", "_RVOL_D", "Ticker"]).reset_index(drop=True)
+    df["_Tier_Priority"] = df["Conviction"].map(TIER_PRIORITY_MAP).fillna(9)
+    df["_Screener_Rank"] = df["Ticker"].map(WATCHLIST_RANK).fillna(999)
+    df = df.sort_values(
+        by=["Date", "Entry_Time", "_Tier_Priority", "_Screener_Rank", "Ticker"]
+    ).reset_index(drop=True)
 
-    today_df["Net_PnL_Max1_50k"] = np.where(
-        np.arange(len(today_df)) < MAX_DAILY_TRADES_CAP, today_df["Net_PnL_50k_1x"], 0.0
-    ).round(2)
-    today_df = today_df.drop(columns=["_Tier_P", "_RVOL_D", "_tp1_hit"], errors="ignore")
+    day_seq = df.groupby("Date").cumcount() + 1
+    df["Net_PnL_Max1_50k"] = np.where(day_seq <= MAX_DAILY_TRADES_CAP, df["Net_PnL_50k_1x"], 0.0).round(2)
 
-    combined_df = pd.concat([kept_old, today_df], ignore_index=True)
-    combined_df.to_csv(LEDGER_FILE, index=False)
-    return today_df, combined_df
+    if frozen_snapshot:
+        df["_Lock_Order"] = 10**9
+        for idx, r in df.iterrows():
+            key = (str(r["Date"]), str(r["Ticker"]), str(r["Side"]), str(r["Entry_Time"]))
+            if key in frozen_snapshot:
+                snap = frozen_snapshot[key]
+                df.at[idx, "Conviction"] = snap["Conviction"]
+                df.at[idx, "Base_1L_PnL"] = snap["Base_1L_PnL"]
+                df.at[idx, "Net_PnL_INR"] = snap["Net_PnL_INR"]
+                df.at[idx, "Net_PnL_50k_1x"] = snap["Net_PnL_50k_1x"]
+                df.at[idx, "Net_PnL_Max1_50k"] = snap["Net_PnL_Max1_50k"]
+                df.at[idx, "_Lock_Order"] = snap["_Orig_Idx"]
+
+        df = df.sort_values(
+            by=["Date", "_Lock_Order", "Entry_Time", "_Tier_Priority", "_Screener_Rank", "Ticker"]
+        ).reset_index(drop=True)
+        df.drop(columns=["_Lock_Order"], inplace=True)
+
+    df.drop(columns=["_Orig_Idx", "_Tier_Priority", "_Screener_Rank"], inplace=True)
+    return df
 
 
-# ==============================================================================
-# 6. TELEGRAM REPORTING & MAIN RUNNER
-# ==============================================================================
 def _calc_window_metrics(sub_df: pd.DataFrame, pnl_col: str) -> tuple:
     if sub_df.empty:
         return 0, 0.0, 0.0, 0.0, 0.0
@@ -672,59 +747,49 @@ def _calc_window_metrics(sub_df: pd.DataFrame, pnl_col: str) -> tuple:
 
 
 def send_telegram_text(msg: str):
+    """Uses HTML parse_mode so underscores never silently fail Telegram delivery."""
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not bot_token or not chat_id:
-        print("Telegram credentials missing; printing message to console:\n" + msg)
         return
     try:
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "Markdown"}).encode()
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": msg, "parse_mode": "HTML"}).encode()
         urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=10)
     except Exception as e:
         print(f"Telegram alert skipped: {e}")
 
 
-def send_telegram_summary(
-    today_str: str,
-    scanned_cnt: int,
-    qualified_cnt: int,
-    nifty_summary: str,
-    top9_list: list,
-    today_df: pd.DataFrame,
-    combined_df: pd.DataFrame,
-):
-    lines = [f"📊 *ORVWB v7 Hybrid Top-{TOP_N_RVOL} RVOL + Nifty Regime + ≤{ENTRY_CUTOFF_TIME} ({today_str})*"]
-    lines.append(f"_(Scanned {scanned_cnt} NSE F&O | {qualified_cnt} ≥ {MIN_RVOL_0930}x RVOL | SmartAPI Top-{TOP_N_RVOL} Fills)_")
-    lines.append(f"• *Nifty 5m Regime:* {nifty_summary}")
+def send_telegram_summary(today_str: str, today_df: pd.DataFrame, combined_df: pd.DataFrame, missing_feeds: list):
+    roster_count = len(WATCHLIST)
+    _, win_rate, pf, total_pnl, max_dd = _calc_window_metrics(combined_df, "Net_PnL_INR")
+    total_50k = combined_df["Net_PnL_50k_1x"].sum() if (not combined_df.empty and "Net_PnL_50k_1x" in combined_df.columns) else 0.0
 
-    if top9_list:
-        top_str = ", ".join(f"{x['symbol']} ({x['rvol']:.2f}x)" for x in top9_list)
-        lines.append(f"• *Today's Top {len(top9_list)} RVOL Basket:* {top_str}")
+    if not combined_df.empty:
+        full_seq = combined_df.groupby("Date").cumcount() + 1
+        full_cap_df = combined_df[full_seq <= MAX_DAILY_TRADES_CAP]
+        c_n, c_wr, c_pf, c_tot, c_dd = _calc_window_metrics(full_cap_df, "Net_PnL_Max1_50k")
     else:
-        lines.append("• *Today's Basket:* No stocks qualified (market holiday or no intraday bars yet).")
+        c_n, c_wr, c_pf, c_tot, c_dd = 0, 0.0, 0.0, 0.0, 0.0
 
+    lines = [f"📊 <b>ORVWB v6 Command Report ({html.escape(today_str)})</b>"]
+    lines.append(f"<i>({html.escape(WATCHLIST_SOURCE)} | 2026 Angel One MIS, 15:00 CAS Exit &amp; 0.10% RT Slip)</i>")
     if today_df.empty:
-        lines.append(
-            f"• *Today's Action:* No ORVWB v7 setups triggered before {ENTRY_CUTOFF_TIME} "
-            f"aligned with Nifty 5m regime."
-        )
+        lines.append(f"• <b>Today's Action:</b> No setups triggered across the {roster_count}-stock NSE watchlist.")
     else:
         for slot_idx, (_, r) in enumerate(today_df.iterrows(), start=1):
-            tier_str = r.get("Conviction", "Tier A")
-            pnl_50k_val = r.get("Net_PnL_50k_1x", 0.0)
-            rv_val = r.get("RVOL_0930", np.nan)
-            rv_tag = f"RVOL {rv_val:.2f}x" if pd.notna(rv_val) else "RVOL N/A"
+            tier_str = html.escape(str(r.get("Conviction", "Tier A")))
+            pnl_50k_val = float(r.get("Net_PnL_50k_1x", 0.0))
             slot_tag = f"Slot #{slot_idx}/{MAX_DAILY_TRADES_CAP}" if slot_idx <= MAX_DAILY_TRADES_CAP else "Cap Skip"
             lines.append(
-                f"• `{r['Ticker']}` [{tier_str} | {rv_tag} | {slot_tag}] ({r['Side']} @ {r['Entry_Time']} | "
-                f"Entry: ₹{r['Entry_Price']} | SL: ₹{r['Stop_Loss']}): "
-                f"{r['Result_R']:+.2f}R | ₹{r['Net_PnL_INR']:+.2f} (50k: ₹{pnl_50k_val:+.2f}) [{r['Status']}]"
+                f"• <code>{html.escape(str(r['Ticker']))}</code> [{tier_str} | {slot_tag}] "
+                f"({r['Side']} @ {r['Entry_Time']} | Entry: ₹{r['Entry_Price']} | SL: ₹{r['Stop_Loss']}): "
+                f"{r['Result_R']:+.2f}R | ₹{r['Net_PnL_INR']:+.2f} (50k: ₹{pnl_50k_val:+.2f}) [{html.escape(str(r['Status']))}]"
             )
         lines.append(
-            f"• *Today's Net (₹1L Adap):* ₹{today_df['Net_PnL_INR'].sum():+,.2f}\n"
-            f"• *Today's Net (₹50k All):* ₹{today_df['Net_PnL_50k_1x'].sum():+,.2f}\n"
-            f"• *Today's Net (Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x):* ₹{today_df['Net_PnL_Max1_50k'].sum():+,.2f}"
+            f"• <b>Today's Net (₹1L Adap):</b> ₹{today_df['Net_PnL_INR'].sum():+,.2f}\n"
+            f"• <b>Today's Net (₹50k All):</b> ₹{today_df['Net_PnL_50k_1x'].sum():+,.2f}\n"
+            f"• <b>Today's Net (Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x):</b> ₹{today_df['Net_PnL_Max1_50k'].sum():+,.2f}"
         )
 
     if not combined_df.empty:
@@ -733,54 +798,197 @@ def send_telegram_summary(
             p_days = paper_df["Date"].nunique()
             p_n, p_wr, p_pf, p_1l, p_dd = _calc_window_metrics(paper_df, "Net_PnL_INR")
             p_50k = paper_df["Net_PnL_50k_1x"].sum()
-
             p_seq = paper_df.groupby("Date").cumcount() + 1
             p_cap_df = paper_df[p_seq <= MAX_DAILY_TRADES_CAP]
             pc_n, pc_wr, pc_pf, pc_tot, pc_dd = _calc_window_metrics(p_cap_df, "Net_PnL_Max1_50k")
 
             lines.append(
-                f"\n🔒 *Live Paper Window (Since {PAPER_TRADE_START_DATE} | {p_days}d):*\n"
-                f"• *All Signals ({p_n}):* WR {p_wr:.1f}% | PF {p_pf:.2f} | ₹1L: ₹{p_1l:+,.2f} | ₹50k: ₹{p_50k:+,.2f}\n"
-                f"• *Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x ({pc_n}):* WR {pc_wr:.1f}% | PF {pc_pf:.2f} | Net: ₹{pc_tot:+,.2f} | DD: ₹{pc_dd:,.2f}"
+                f"\n🔒 <b>Live Paper Window (Since {PAPER_TRADE_START_DATE} | {p_days}d):</b>\n"
+                f"• <b>All Signals ({p_n}):</b> WR {p_wr:.1f}% | PF {p_pf:.2f} | ₹1L: ₹{p_1l:+,.2f} | ₹50k: ₹{p_50k:+,.2f}\n"
+                f"• <b>Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x ({pc_n}):</b> WR {pc_wr:.1f}% | PF {pc_pf:.2f} | Net: ₹{pc_tot:+,.2f} | DD: ₹{pc_dd:,.2f}"
             )
+
+    lines.append(
+        f"\n📈 <b>99d Real-World Ledger Telemetry ({roster_count} Active NSE Stocks):</b>\n"
+        f"• <b>All Trades ({len(combined_df)}):</b> WR {win_rate:.1f}% | PF {pf:.2f} | ₹1L: ₹{total_pnl:,.2f} (DD: ₹{max_dd:,.2f})\n"
+        f"• <b>₹50k All:</b> ₹{total_50k:,.2f} | <b>Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x ({c_n}):</b> ₹{c_tot:,.2f} (PF {c_pf:.2f} | DD: ₹{c_dd:,.2f})"
+    )
+
+    if missing_feeds:
+        lines.append(f"⚠️ <b>API Watchdog:</b> Missing feed on {html.escape(', '.join(missing_feeds))}")
 
     send_telegram_text("\n".join(lines))
 
 
-def main():
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
-    print(f"=== ORVWB v7 Hybrid Top-{TOP_N_RVOL} RVOL + Nifty Regime + <={ENTRY_CUTOFF_TIME} ({today_str}) ===")
+def run_single_pass(smart_api, scrip_df: pd.DataFrame, today_str: str) -> tuple:
+    all_new_trades = []
+    missing_feeds = []
+    active_tickers = {f"{item['symbol']}.{item['exchange']}" for item in WATCHLIST}
 
-    scrip_df = load_token_map()
-    universe = build_nse_fno_universe(scrip_df)
+    for item in WATCHLIST:
+        sym, exch = item["symbol"], item["exchange"]
+        token = resolve_token(scrip_df, item)
+        if not token:
+            missing_feeds.append(f"{sym}.{exch}")
+            continue
+        candles = fetch_5m_candles(smart_api, exch, token, days_back=LOOKBACK_DAYS, drop_unclosed=True)
+        if candles.empty:
+            missing_feeds.append(f"{sym}.{exch}")
+            continue
+        sim_trades = simulate_orvwb_v6(candles, sym, exch)
+        all_new_trades.extend(sim_trades)
 
-    # Fetch Nifty 5m regime for today before simulating entries
-    nifty_day, nifty_summary = fetch_nifty_5m_today(today_str)
+    new_df = pd.DataFrame(all_new_trades)
+    if new_df.empty:
+        return pd.DataFrame(), pd.DataFrame(), missing_feeds
 
-    # Stage 1: Full A-Z RVOL scan via yfinance (~25s, zero SmartAPI rate limits)
-    qualified, scanned_cnt = scan_rvol_yfinance(universe, today_str)
-    top9 = qualified[:TOP_N_RVOL]
+    combined_df = merge_ledger_with_paper_lock(new_df, active_tickers, today_str)
+    combined_df = apply_adaptive_conviction_sizing(combined_df, today_str=today_str)
+    combined_df.to_csv(LEDGER_FILE, index=False)
+    today_df = combined_df[combined_df["Date"] == today_str]
+    return today_df, combined_df, missing_feeds
 
-    print(f"\nTop {len(top9)} 09:30 RVOL Leaders for {today_str}:")
-    for rank, q in enumerate(top9, start=1):
-        print(f"  #{rank} {q['symbol']}.NSE — RVOL {q['rvol']:.2f}x")
 
-    # Stage 2: Exact broker 5m simulation on Top 9 only via SmartAPI (~12s)
-    today_trades = []
-    if top9:
+def run_continuous_live_loop():
+    now_ist = datetime.now(IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
+
+    # Early single-pass exit on weekends or after 15:01 IST (prevents duplicate 99d downloads)
+    if now_ist.weekday() >= 5 or now_ist.strftime("%H:%M") >= "15:01":
+        print(f"Weekend/post-close run detected ({today_str} | {WATCHLIST_SOURCE}). Running single pass...")
         smart_api = get_angel_session()
-        for q in top9:
-            candles = fetch_5m_candles_single(smart_api, q["exchange"], q["token"], days_back=LOOKBACK_DAYS)
-            if candles.empty:
-                print(f"  [Warn] No SmartAPI candles returned for {q['symbol']}.NSE; skipping.")
-                continue
-            t_list = simulate_today_orvwb(candles, nifty_day, q["symbol"], q["exchange"], today_str, q["rvol"])
-            today_trades.extend(t_list)
+        scrip_df = load_token_map()
+        today_df, combined_df, mf = run_single_pass(smart_api, scrip_df, today_str)
+        if not combined_df.empty:
+            send_telegram_summary(today_str, today_df, combined_df, mf)
+        return
 
-    today_df, combined_df = update_ledger_with_today(today_trades, today_str)
-    send_telegram_summary(today_str, scanned_cnt, len(qualified), nifty_summary, top9, today_df, combined_df)
-    print(f"Done. Today's setups: {len(today_trades)} | Ledger rows: {len(combined_df)}")
+    print(f"=== Starting Continuous Shadow-Live Engine ({WATCHLIST_SOURCE}) for {today_str} ===")
+
+    smart_api = get_angel_session()
+    scrip_df = load_token_map()
+
+    token_cache = {}
+    historical_trades = []
+    today_trade_cache = {}
+    missing_feeds = []
+
+    for item in WATCHLIST:
+        sym, exch = item["symbol"], item["exchange"]
+        t_key = f"{sym}.{exch}"
+        token = resolve_token(scrip_df, item)
+        if not token:
+            missing_feeds.append(t_key)
+            continue
+        token_cache[t_key] = (sym, exch, token)
+        candles_99d = fetch_5m_candles(smart_api, exch, token, days_back=LOOKBACK_DAYS, drop_unclosed=True)
+        if not candles_99d.empty:
+            sim_t = simulate_orvwb_v6(candles_99d, sym, exch)
+            historical_trades.extend([t for t in sim_t if t["Date"] != today_str])
+            today_init = [t for t in sim_t if t["Date"] == today_str]
+            if today_init:
+                today_trade_cache[t_key] = today_init
+            print(f"Pre-loaded 99d history for {t_key}: {len(sim_t)} setups.")
+        else:
+            missing_feeds.append(t_key)
+
+    send_telegram_text(
+        f"🟢 <b>ORVWB v6 Shadow-Live Engine Armed ({today_str})</b>\n"
+        f"• <b>Watchlist Source:</b> {html.escape(WATCHLIST_SOURCE)} (Loaded: {len(token_cache)}/{MAX_WATCHLIST_STOCKS})\n"
+        f"• <b>Slot #1 Tie-Breaker:</b> Conviction Tier → Screener Rank\n"
+        f"• <b>Cost Model:</b> 2026 Angel One MIS Taxes (Rounded) + 0.10% RT Slip\n"
+        f"• <b>CAS-Safe EOD Cutoff:</b> <code>15:00 IST</code> (14:55 bar close)\n"
+        f"• <b>Paper Lock:</b> Immutable since <code>{PAPER_TRADE_START_DATE}</code>\n"
+        f"• <b>Mode:</b> Closed-Bar 5m Live Polling (<code>09:35:15</code> – <code>15:00:15 IST</code>)"
+    )
+
+    alerted_states = {}
+    active_tickers = {f"{item['symbol']}.{item['exchange']}" for item in WATCHLIST}
+    combined_df = pd.DataFrame()
+
+    while True:
+        now_ist = datetime.now(IST)
+        hm_str = now_ist.strftime("%H:%M")
+
+        if hm_str < "09:35" or (hm_str == "09:35" and now_ist.second < POLL_DELAY_SECONDS):
+            target_935 = now_ist.replace(hour=9, minute=35, second=POLL_DELAY_SECONDS, microsecond=0)
+            wait_s = max((target_935 - now_ist).total_seconds(), 1.0)
+            print(f"[{now_ist.strftime('%H:%M:%S')}] Waiting {wait_s:.0f}s for 09:35:{POLL_DELAY_SECONDS:02d} IST first closed bar...")
+            time.sleep(min(wait_s, 30.0))
+            continue
+
+        if hm_str == "12:30" and now_ist.second < 30:
+            try:
+                smart_api = get_angel_session()
+            except Exception as e:
+                print(f"Midday session refresh warning: {e}")
+
+        # Capture poll_start BEFORE fetching so a slow 14:55 poll never skips the final 15:00:15 pass
+        poll_start = datetime.now(IST)
+
+        for t_key, (sym, exch, token) in token_cache.items():
+            candles_10d = fetch_5m_candles(smart_api, exch, token, days_back=10, drop_unclosed=True)
+            if candles_10d.empty:
+                continue
+            sim_recent = simulate_orvwb_v6(candles_10d, sym, exch)
+            today_t = [t for t in sim_recent if t["Date"] == today_str]
+            if today_t:
+                today_trade_cache[t_key] = today_t
+
+        today_live_trades = []
+        for cached_list in today_trade_cache.values():
+            today_live_trades.extend(cached_list)
+
+        all_trades = historical_trades + today_live_trades
+        new_df = pd.DataFrame(all_trades)
+        if not new_df.empty:
+            combined_df = merge_ledger_with_paper_lock(new_df, active_tickers, today_str)
+            combined_df = apply_adaptive_conviction_sizing(combined_df, today_str=today_str)
+            combined_df.to_csv(LEDGER_FILE, index=False)
+            today_df = combined_df[combined_df["Date"] == today_str]
+
+            new_events = []
+            for slot_idx, (_, r) in enumerate(today_df.iterrows(), start=1):
+                t_k = f"{r['Ticker']}_{r['Entry_Time']}"
+                cur_status = str(r["Status"])
+                if alerted_states.get(t_k) != cur_status:
+                    alerted_states[t_k] = cur_status
+                    slot_tag = f"Slot #{slot_idx}/{MAX_DAILY_TRADES_CAP}" if slot_idx <= MAX_DAILY_TRADES_CAP else f"Outside {MAX_DAILY_TRADES_CAP}/Day Cap"
+                    new_events.append(
+                        f"⚡ <b>Live Signal Update ({hm_str} IST)</b>\n"
+                        f"• <code>{html.escape(str(r['Ticker']))}</code> [{html.escape(str(r['Conviction']))} | {slot_tag}] ({r['Side']} @ {r['Entry_Time']})\n"
+                        f"• <b>Entry:</b> ₹{r['Entry_Price']} | <b>SL:</b> ₹{r['Stop_Loss']} | <b>TP2:</b> ₹{r['Target_2.5R']}\n"
+                        f"• <b>Status:</b> <code>{html.escape(cur_status)}</code> ({r['Result_R']:+.2f}R | ₹1L: ₹{r['Net_PnL_INR']:+.2f} | 50k: ₹{r['Net_PnL_50k_1x']:+.2f})"
+                    )
+            if new_events:
+                send_telegram_text("\n\n".join(new_events))
+
+        hm_start = poll_start.strftime("%H:%M")
+        if hm_start >= "15:01" or (hm_start == "15:00" and poll_start.second >= POLL_DELAY_SECONDS):
+            print("15:00:15+ IST CAS-Safe EOD Square-Off poll completed. Sending final Command Report...")
+            today_df = combined_df[combined_df["Date"] == today_str] if not combined_df.empty else pd.DataFrame()
+            send_telegram_summary(today_str, today_df, combined_df, missing_feeds)
+            break
+
+        now_ist = datetime.now(IST)
+        next_min = (now_ist.minute // 5 + 1) * 5
+        if next_min >= 60:
+            next_run = (now_ist + timedelta(hours=1)).replace(minute=0, second=POLL_DELAY_SECONDS, microsecond=0)
+        else:
+            next_run = now_ist.replace(minute=next_min, second=POLL_DELAY_SECONDS, microsecond=0)
+        sleep_secs = max((next_run - now_ist).total_seconds(), 2.0)
+        print(f"[{now_ist.strftime('%H:%M:%S')}] Scan complete. Today trades: {len(today_live_trades)}. Sleeping {sleep_secs:.1f}s until {next_run.strftime('%H:%M:%S')} IST...")
+        time.sleep(sleep_secs)
 
 
 if __name__ == "__main__":
-    main()
+    if "--live-loop" in sys.argv:
+        run_continuous_live_loop()
+    else:
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        print(f"=== Running ORVWB v6 Single-Pass Bot ({WATCHLIST_SOURCE}) for {today_str} ===")
+        smart_api = get_angel_session()
+        scrip_df = load_token_map()
+        today_df, combined_df, missing_feeds = run_single_pass(smart_api, scrip_df, today_str)
+        if not combined_df.empty:
+            send_telegram_summary(today_str, today_df, combined_df, missing_feeds)
