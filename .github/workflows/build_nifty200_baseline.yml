@@ -1,0 +1,53 @@
+name: Build NIFTY 200 Baseline Cache
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nifty200-baseline-builder
+  cancel-in-progress: true
+
+jobs:
+  build-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp logzero websocket-client requests pandas
+
+      - name: Build NIFTY 200 baseline CSV
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: python scripts/build_nifty200_baseline.py
+
+      - name: Commit updated baseline CSV
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/nifty200_baseline.csv
+          if [ -f data/ind_nifty200list.csv ]; then
+            git add data/ind_nifty200list.csv
+          fi
+          if ! git diff --staged --quiet; then
+            git commit -m "Update NIFTY 200 baseline cache"
+            git push
+          else
+            echo "No changes to commit."
+          fi
