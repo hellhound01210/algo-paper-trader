@@ -1,0 +1,43 @@
+name: NIFTY 200 Morning Telegram Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_wait:
+        description: "Skip waiting until 09:30:08 IST (for off-market testing)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: nifty200-morning-scanner
+  cancel-in-progress: true
+
+jobs:
+  morning-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp logzero websocket-client requests pandas
+
+      - name: Run 09:30 NIFTY 200 Scanner
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SKIP_WAIT: ${{ inputs.skip_wait }}
+        run: python scripts/scan_nifty200_morning.py
