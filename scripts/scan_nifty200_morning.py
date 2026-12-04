@@ -30,7 +30,7 @@ BATCH_SLEEP_SEC = 1.1
 
 def send_telegram(text: str) -> None:
     bot_token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
-    chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
+    chat_id = os.environ["TELEGRAM_ID"].strip()
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     resp = requests.post(
         url,
