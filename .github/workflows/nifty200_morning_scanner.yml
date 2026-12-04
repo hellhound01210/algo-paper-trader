@@ -38,6 +38,6 @@ jobs:
           ANGEL_MPIN: ${{ secrets.ANGEL_PIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
           SKIP_WAIT: ${{ inputs.skip_wait }}
         run: python scripts/scan_nifty200_morning.py
