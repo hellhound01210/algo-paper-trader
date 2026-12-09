@@ -1,0 +1,64 @@
+name: ORVWB TOD Baseline Builder
+
+on:
+  schedule:
+    # Mon-Fri 16:15 IST (10:45 UTC)
+    - cron: '45 10 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: orvwb-tod-baseline
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-baseline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build 20d Median TOD Baselines
+        env:
+          PYTHONUNBUFFERED: '1'
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+        run: python orvwb_screener.py --mode baseline
+
+      - name: Commit and Push Baseline CSV
+        run: |
+          if [ -s ORVWB_TOD_Baselines.csv ] && [ "$(wc -l < ORVWB_TOD_Baselines.csv)" -gt 1 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ORVWB_TOD_Baselines.csv
+            if ! git diff --staged --quiet; then
+              git commit -m "Auto-update ORVWB 20d median TOD baselines"
+              for attempt in 1 2 3; do
+                git pull --rebase --autostash origin main && git push && exit 0
+                echo "Push attempt $attempt failed; retrying in 5s..."
+                sleep 5
+              done
+              exit 1
+            fi
+          else
+            echo "Skipping commit: ORVWB_TOD_Baselines.csv missing or empty."
+          fi
