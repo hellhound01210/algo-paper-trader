@@ -1,8 +1,9 @@
 import html
+import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -13,8 +14,9 @@ from SmartApi.smartConnect import SmartConnect
 
 IST = ZoneInfo("Asia/Kolkata")
 BASELINE_CSV = Path("data/nifty200_baseline.csv")
+BENCHMARK_SYMBOL = "NIFTYBEES"
 
-# Scanner Filter Thresholds
+# Core Liquidity & Volatility Thresholds
 MIN_PRICE = 150.0
 MIN_ADR_PCT = 2.5
 MIN_TOD_RVOL = 1.5
@@ -22,7 +24,16 @@ MIN_ABS_CHG_PCT = 1.0
 MAX_ABS_CHG_PCT = 4.0
 MIN_TURNOVER_INR = 50_000_000  # Rs 5 Crore minimum turnover
 CIRCUIT_BUFFER_PCT = 0.5       # Exclude stocks within 0.5% of circuit limits
+
+# Quality Pre-Filters (prevent stretched / trapped / duplicate slots)
+REQUIRE_ATP_ALIGNMENT = True   # Longs >= ATP, Shorts <= ATP (fails closed if ATP missing)
+MAX_MOVE_ADR_RATIO = 1.00      # Skip ORB opens that already burned >1.0x ADR
+MAX_ORB_ADR_RATIO = 0.85       # Skip 15m ORB ranges wider than 0.85x ADR (09:30-09:32 IST only)
+CONFLUENCE_PCT = 0.40          # <=0.40% to PDH/PDL allowed as confluent ORB+PDH/PDL breakout
+MIN_LEVEL_ROOM_PCT = 1.70      # Clears 0.82% stop floor x 2R (1.64%) + small buffer
+MAX_PER_INDUSTRY = 1           # Diversify across sectors
 TOP_N = 5
+VWAP_WATCH_N = 2               # Compact watchlist for stretched leaders (VWAP pullback only)
 
 BATCH_SIZE = 50
 BATCH_SLEEP_SEC = 1.1
@@ -148,8 +159,7 @@ def fetch_quotes_bulk(smart_api: SmartConnect, tokens: list[str]) -> tuple[dict[
     return fetched_map, unfetched_all
 
 
-def expected_prev_trading_day(today_date) -> datetime.date:
-    # Mon -> Fri (3 days back), Sun -> Fri (2 days back), else yesterday (1 day back)
+def expected_prev_trading_day(today_date: date) -> date:
     wd = today_date.weekday()
     if wd == 0:
         return today_date - timedelta(days=3)
@@ -158,14 +168,111 @@ def expected_prev_trading_day(today_date) -> datetime.date:
     return today_date - timedelta(days=1)
 
 
+def get_tod_baseline_vol(row: dict, scan_dt: datetime) -> tuple[float, bool]:
+    """
+    Returns (expected_cum_vol, is_time_aligned) using linear interpolation on
+    tod_vol_json across 09:30-11:32 IST (clamped to 11:30). Falls back safely to med_15m_vol.
+    """
+    med_15m = float(row.get("med_15m_vol") or 0.0)
+    is_weekend = scan_dt.weekday() >= 5
+    mins_from_0930 = (scan_dt.hour - 9) * 60 + (scan_dt.minute - 30) + scan_dt.second / 60.0
+
+    if not is_weekend and 0.0 <= mins_from_0930 <= 122.0:
+        raw_json = row.get("tod_vol_json")
+        if raw_json and isinstance(raw_json, str):
+            try:
+                tod_map = json.loads(raw_json)
+                clamped = min(mins_from_0930, 120.0)
+                slot_idx = min(int(clamped // 5), 24)
+                next_idx = min(slot_idx + 1, 24)
+                frac = (clamped - slot_idx * 5) / 5.0 if next_idx > slot_idx else 0.0
+
+                base = datetime(2000, 1, 1, 9, 30)
+                k0 = (base + timedelta(minutes=5 * slot_idx)).strftime("%H:%M")
+                k1 = (base + timedelta(minutes=5 * next_idx)).strftime("%H:%M")
+                v0 = float(tod_map.get(k0) or 0.0)
+                v1 = float(tod_map.get(k1) or v0)
+                if v0 > 0:
+                    return (v0 + frac * (v1 - v0), True)
+            except Exception:
+                pass
+
+        if 0.0 <= mins_from_0930 <= 2.5 and med_15m > 0:
+            return (med_15m, True)
+
+    return (med_15m, False)
+
+
+def check_level_runway(
+    is_long: bool,
+    high: float,
+    low: float,
+    pdh: float,
+    pdl: float,
+    is_orb_window: bool,
+) -> tuple[bool, str]:
+    """
+    Directional runway check against PDH/PDL:
+    - Beyond PDH (long) / PDL (short): clear runway.
+    - Within <=0.40% of PDH/PDL: confluent ORH+PDH / ORL+PDL breakout (allowed).
+    - Between 0.40% and 1.70%: trap zone (too far to merge, too tight for 2R).
+    - >=1.70%: clear 2R runway.
+    """
+    hi_lbl = "ORH" if is_orb_window else "High"
+    lo_lbl = "ORL" if is_orb_window else "Low"
+
+    if is_long:
+        if pdh > high > 0:
+            room_pct = (pdh - high) / high * 100.0
+            if room_pct <= CONFLUENCE_PCT:
+                return (True, f"Confluent {hi_lbl}+PDH (+{room_pct:.2f}%)")
+            if room_pct >= MIN_LEVEL_ROOM_PCT:
+                return (True, f"PDH +{room_pct:.1f}% above {hi_lbl}")
+            return (False, f"PDH +{room_pct:.1f}% above {hi_lbl}")
+        return (True, "Clear above PDH")
+
+    if 0 < pdl < low:
+        room_pct = (low - pdl) / low * 100.0
+        if room_pct <= CONFLUENCE_PCT:
+            return (True, f"Confluent {lo_lbl}+PDL (-{room_pct:.2f}%)")
+        if room_pct >= MIN_LEVEL_ROOM_PCT:
+            return (True, f"PDL -{room_pct:.1f}% below {lo_lbl}")
+        return (False, f"PDL -{room_pct:.1f}% below {lo_lbl}")
+    return (True, "Clear below PDL")
+
+
+def select_diversified(candidates: list[dict], top_n: int, max_per_industry: int) -> tuple[list[dict], int]:
+    selected: list[dict] = []
+    ind_counts: dict[str, int] = {}
+    sector_skipped = 0
+
+    for c in candidates:
+        ind = c.get("industry", "Unknown")
+        if ind != "Unknown" and ind_counts.get(ind, 0) >= max_per_industry:
+            sector_skipped += 1
+            continue
+        selected.append(c)
+        if ind != "Unknown":
+            ind_counts[ind] = ind_counts.get(ind, 0) + 1
+        if len(selected) >= top_n:
+            break
+    return selected, sector_skipped
+
+
 def format_alert(
     scan_dt: datetime,
-    passed: list[dict],
+    benchmark: dict | None,
+    selected: list[dict],
+    total_qualified: int,
+    vwap_watch: list[dict],
     runners_up: list[dict],
+    drop_counts: dict[str, int],
     total_fetched: int,
     unfetched_count: int,
     pdh_date_str: str,
     pdh_is_stale: bool,
+    rvol_aligned: bool,
+    is_orb_window: bool,
 ) -> str:
     is_weekend = scan_dt.weekday() >= 5
     in_market_hours = (
@@ -176,55 +283,99 @@ def format_alert(
             or (scan_dt.hour == 15 and scan_dt.minute <= 30)
         )
     )
-    is_orb_window = not is_weekend and scan_dt.hour == 9 and scan_dt.minute == 30
-    is_rvol_aligned = not is_weekend and scan_dt.hour == 9 and 30 <= scan_dt.minute <= 32
 
     range_label = "15m ORB" if is_orb_window else f"Session ({scan_dt.strftime('%H:%M')})"
+    range_short = "ORB" if is_orb_window else "Rng"
     pdh_label = f"PDL/PDH ({pdh_date_str})" if pdh_is_stale else "PDL/PDH"
 
     warnings = []
     if not in_market_hours:
         warnings.append("Off-market run (last session quotes)")
-    if not is_rvol_aligned:
-        warnings.append("RVOL skewed (cumulative vol vs 09:15-09:30 median)")
+    if not rvol_aligned:
+        warnings.append("RVOL outside 09:30-11:32 curve (vs 09:30 median)")
+    if not is_orb_window:
+        warnings.append("ORB-width cap skipped outside 09:30-09:32")
     if pdh_is_stale:
-        warnings.append(f"PDH/PDL from {pdh_date_str} (run Baseline workflow after 16:00 for fresh levels)")
+        warnings.append(f"PDH/PDL from {pdh_date_str} (run Baseline workflow after 16:00)")
     if unfetched_count > 0:
         warnings.append(f"{unfetched_count} symbols unfetched")
 
     lines = [
         f"<b>NIFTY 200 SCAN | {scan_dt.strftime('%d %b %H:%M:%S IST')}</b>",
-        f"<i>Scanned {total_fetched} stocks | ADR&gt;={MIN_ADR_PCT}% | RVOL&gt;={MIN_TOD_RVOL}x | Chg {MIN_ABS_CHG_PCT}-{MAX_ABS_CHG_PCT}%</i>",
+        (
+            f"<i>Scanned {total_fetched} | ADR&gt;={MIN_ADR_PCT}% | RVOL&gt;={MIN_TOD_RVOL}x | "
+            f"Chg {MIN_ABS_CHG_PCT}-{MAX_ABS_CHG_PCT}% (&lt;={MAX_MOVE_ADR_RATIO:.1f}x ADR)</i>"
+        ),
     ]
+
+    if benchmark:
+        b_side = "🟢" if benchmark["chg_pct"] >= 0 else "🔴"
+        if benchmark["has_atp"]:
+            b_atp_str = (
+                f"{'Above ATP' if benchmark['ltp'] >= benchmark['atp'] else 'Below ATP'} "
+                f"(₹{benchmark['atp']:,.2f})"
+            )
+        else:
+            b_atp_str = "ATP N/A"
+        lines.append(
+            f"📊 {b_side} <b>{html.escape(benchmark['symbol'])}</b>: "
+            f"₹{benchmark['ltp']:,.2f} ({benchmark['chg_pct']:+.2f}%) | "
+            f"{b_atp_str} | "
+            f"{range_label}: ₹{benchmark['low']:,.2f}–₹{benchmark['high']:,.2f}"
+        )
+
     if warnings:
         lines.append("⚠️ " + " | ".join(html.escape(w) for w in warnings))
     lines.append("")
 
-    if passed:
-        lines.append(f"<b>Top {len(passed)} In-Play Candidates:</b>")
-        for idx, r in enumerate(passed, start=1):
+    if selected:
+        lines.append(f"<b>Top {len(selected)} ORB / Breakout Candidates ({total_qualified} clean passed):</b>")
+        for idx, r in enumerate(selected, start=1):
             side = "🟢" if r["chg_pct"] > 0 else "🔴"
-            atp_rel = "Above ATP" if r["ltp"] >= r["atp"] else "Below ATP"
+            atp_str = (
+                f"{'Above ATP' if r['ltp'] >= r['atp'] else 'Below ATP'} (₹{r['atp']:,.2f})"
+                if r["has_atp"]
+                else "ATP N/A"
+            )
+            ind_tag = f" [{html.escape(r['industry'])}]" if r["industry"] != "Unknown" else ""
             lines.append(
-                f"{idx}. {side} <b>{html.escape(r['symbol'])}</b> | "
+                f"{idx}. {side} <b>{html.escape(r['symbol'])}</b>{ind_tag} | "
                 f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%)\n"
-                f"   RVOL: <b>{r['tod_rvol']:.2f}x</b> | ADR: {r['adr_pct']:.1f}% | "
-                f"TO: ₹{r['turnover_cr']:.1f}Cr\n"
-                f"   {atp_rel} (₹{r['atp']:,.2f}) | {range_label}: ₹{r['low']:,.2f}–₹{r['high']:,.2f}\n"
-                f"   {pdh_label}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f}"
+                f"   RVOL: <b>{r['tod_rvol']:.2f}x</b> | ADR: {r['adr_pct']:.1f}% "
+                f"(Move {r['move_adr']:.2f}x | {range_short} {r['range_adr']:.2f}x) | TO: ₹{r['turnover_cr']:.1f}Cr\n"
+                f"   {atp_str} | {range_label}: ₹{r['low']:,.2f}–₹{r['high']:,.2f}\n"
+                f"   {pdh_label}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f} ({html.escape(r['runway_note'])})"
             )
     else:
-        lines.append("<b>No stocks met all strict criteria.</b>")
+        lines.append("<b>No stocks met all strict ORB quality criteria.</b>")
         if runners_up:
             lines.append("\n<b>Closest Runners-Up (by TOD-RVOL):</b>")
             for idx, r in enumerate(runners_up, start=1):
+                reason = f" | Missed: {html.escape(r['reject_reason'])}" if r.get("reject_reason") else ""
                 lines.append(
                     f"{idx}. <b>{html.escape(r['symbol'])}</b> | "
                     f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%) | "
-                    f"RVOL: {r['tod_rvol']:.2f}x | ADR: {r['adr_pct']:.1f}%"
+                    f"RVOL: {r['tod_rvol']:.2f}x | ADR: {r['adr_pct']:.1f}%{reason}"
                 )
 
-    lines.append("\n<i>Confirm VWAP (hlc3), closed 5m candle &amp; broker MIS eligibility on TradingView before entry.</i>")
+    if vwap_watch:
+        lines.append("\n<b>Extended Watch (VWAP Pullback Only — Do Not Chase Open):</b>")
+        for r in vwap_watch:
+            side = "🟢" if r["chg_pct"] > 0 else "🔴"
+            ind_tag = f" [{html.escape(r['industry'])}]" if r["industry"] != "Unknown" else ""
+            lines.append(
+                f"• {side} <b>{html.escape(r['symbol'])}</b>{ind_tag} | "
+                f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%) | "
+                f"RVOL: <b>{r['tod_rvol']:.2f}x</b> | "
+                f"Move {r['move_adr']:.2f}x / {range_short} {r['range_adr']:.2f}x ADR | "
+                f"ATP: ₹{r['atp']:,.2f}"
+            )
+
+    nonzero_drops = [f"{k}({v})" for k, v in drop_counts.items() if v > 0]
+    if nonzero_drops:
+        lines.append(f"\n<i>Primary filter drops: {', '.join(nonzero_drops)}</i>")
+
+    lines.append("<i>Confirm VWAP (hlc3), closed 5m candle &amp; broker MIS eligibility before entry.</i>")
     return "\n".join(lines)
 
 
@@ -238,28 +389,73 @@ def main() -> None:
     if df.empty:
         raise RuntimeError("data/nifty200_baseline.csv is empty.")
 
+    # Backward-compatible handling if optional new columns are absent
+    if "industry" not in df.columns:
+        df["industry"] = "Unknown"
+    else:
+        df["industry"] = df["industry"].fillna("Unknown").astype(str).str.strip()
+
+    if "is_benchmark" in df.columns:
+        is_bench_mask = df["is_benchmark"].fillna(False).astype(str).str.lower() == "true"
+    else:
+        is_bench_mask = df["symbol"].astype(str).str.strip().str.upper() == BENCHMARK_SYMBOL
+
+    bench_df = df[is_bench_mask]
+    stock_df = df[~is_bench_mask]
+    if stock_df.empty:
+        raise RuntimeError("No equity rows found in data/nifty200_baseline.csv.")
+
     now_ist = datetime.now(IST)
-    latest_candle_date = pd.to_datetime(df["last_candle_date"]).max().date()
+    latest_candle_date = pd.to_datetime(stock_df["last_candle_date"]).max().date()
     pdh_is_stale = latest_candle_date < expected_prev_trading_day(now_ist.date())
     pdh_date_str = latest_candle_date.strftime("%d %b")
 
     # Fail-fast SmartAPI login at ~09:20
     smart_api = login_smartapi()
-    print(f"Pre-flight OK ({len(df)} baselines loaded, SmartAPI authenticated).")
+    print(f"Pre-flight OK ({len(stock_df)} equities + {len(bench_df)} benchmark loaded, SmartAPI authenticated).")
 
     wait_until_scan_time(skip_wait)
 
     scan_dt = datetime.now(IST)
-    tokens = df["token"].astype(str).str.strip().tolist()
-    quotes, unfetched = fetch_quotes_bulk(smart_api, tokens)
+    all_tokens = df["token"].astype(str).str.strip().drop_duplicates().tolist()
+    quotes, unfetched = fetch_quotes_bulk(smart_api, all_tokens)
 
     if not quotes:
         raise RuntimeError("Zero quotes returned from SmartAPI /market/v1/quote/. Check API key / Static IP / session.")
 
-    passed = []
-    runners_up = []
+    # Extract benchmark market bias
+    benchmark_info = None
+    benchmark_fetched = False
+    if not bench_df.empty:
+        b_row = bench_df.iloc[0].to_dict()
+        b_q = quotes.get(str(b_row["token"]).strip())
+        if b_q:
+            benchmark_fetched = True
+            b_ltp = float(b_q.get("ltp") or 0)
+            b_prev = float(b_q.get("close") or b_row["prev_close"] or 0)
+            if b_ltp > 0 and b_prev > 0:
+                b_atp = float(b_q.get("avgPrice") or 0)
+                benchmark_info = {
+                    "symbol": b_row["symbol"],
+                    "ltp": b_ltp,
+                    "chg_pct": (b_ltp - b_prev) / b_prev * 100.0,
+                    "atp": b_atp,
+                    "has_atp": b_atp > 0,
+                    "high": float(b_q.get("high") or b_ltp),
+                    "low": float(b_q.get("low") or b_ltp),
+                }
 
-    for row in df.to_dict("records"):
+    is_weekend = scan_dt.weekday() >= 5
+    is_orb_window = (not is_weekend) and (scan_dt.hour == 9 and 30 <= scan_dt.minute <= 32)
+    enforce_orb_width = is_orb_window
+
+    passed: list[dict] = []
+    vwap_watch_pool: list[dict] = []
+    runners_up: list[dict] = []
+    rvol_aligned_any = False
+    drop_counts = {"ATP": 0, "PDH/PDL-Wall": 0, "ADR-Move": 0, "ORB-Width": 0, "Sector-dup": 0}
+
+    for row in stock_df.to_dict("records"):
         tok = str(row["token"]).strip()
         q = quotes.get(tok)
         if not q:
@@ -273,15 +469,21 @@ def main() -> None:
         vol = float(q.get("tradeVolume") or 0)
         uc = float(q.get("upperCircuit") or 0)
         lc = float(q.get("lowerCircuit") or 0)
-        med_vol = float(row["med_15m_vol"] or 0)
         adr_pct = float(row["adr_pct"] or 0)
+        pdh = float(row["pdh"])
+        pdl = float(row["pdl"])
 
-        if ltp < MIN_PRICE or prev_close <= 0 or med_vol <= 0 or vol <= 0:
+        baseline_vol, is_aligned = get_tod_baseline_vol(row, scan_dt)
+        if is_aligned:
+            rvol_aligned_any = True
+
+        if ltp < MIN_PRICE or prev_close <= 0 or baseline_vol <= 0 or vol <= 0 or adr_pct <= 0:
             continue
 
-        eff_atp = atp if atp > 0 else ltp
+        has_atp = atp > 0
+        eff_atp = atp if has_atp else ltp
         chg_pct = (ltp - prev_close) / prev_close * 100.0
-        tod_rvol = vol / med_vol
+        tod_rvol = vol / baseline_vol
         turnover = eff_atp * vol
 
         near_uc = uc > 0 and ((uc - ltp) / uc * 100.0) <= CIRCUIT_BUFFER_PCT
@@ -289,41 +491,102 @@ def main() -> None:
         if near_uc or near_lc:
             continue
 
+        is_long = chg_pct > 0
+        move_adr = abs(chg_pct) / adr_pct
+        range_pct = (high - low) / prev_close * 100.0 if high >= low else 0.0
+        range_adr = range_pct / adr_pct
+        atp_ok = has_atp and ((ltp >= atp) if is_long else (ltp <= atp))
+        runway_ok, runway_note = check_level_runway(is_long, high, low, pdh, pdl, is_orb_window)
+
         entry = {
             "symbol": row["symbol"],
+            "industry": row.get("industry", "Unknown"),
             "ltp": ltp,
             "chg_pct": chg_pct,
             "tod_rvol": tod_rvol,
             "adr_pct": adr_pct,
+            "move_adr": move_adr,
+            "range_adr": range_adr,
             "turnover_cr": turnover / 1e7,
-            "atp": eff_atp,
+            "atp": atp,
+            "has_atp": has_atp,
             "high": high,
             "low": low,
-            "pdh": float(row["pdh"]),
-            "pdl": float(row["pdl"]),
+            "pdh": pdh,
+            "pdl": pdl,
+            "runway_note": runway_note,
+            "core_ok": False,
+            "reject_reason": "",
         }
 
-        if (
+        core_ok = (
             turnover >= MIN_TURNOVER_INR
             and adr_pct >= MIN_ADR_PCT
             and tod_rvol >= MIN_TOD_RVOL
             and MIN_ABS_CHG_PCT <= abs(chg_pct) <= MAX_ABS_CHG_PCT
-        ):
-            passed.append(entry)
-        elif turnover >= MIN_TURNOVER_INR and abs(chg_pct) >= 0.75:
+        )
+        entry["core_ok"] = core_ok
+
+        if core_ok:
+            fail_pairs: list[tuple[str, str]] = []
+            if REQUIRE_ATP_ALIGNMENT and not atp_ok:
+                fail_pairs.append(("ATP", "ATP missing" if not has_atp else "ATP conflict"))
+            if not runway_ok:
+                fail_pairs.append(("PDH/PDL-Wall", runway_note))
+            if move_adr > MAX_MOVE_ADR_RATIO:
+                fail_pairs.append(("ADR-Move", f"Move {move_adr:.2f}x ADR"))
+            if enforce_orb_width and range_adr > MAX_ORB_ADR_RATIO:
+                fail_pairs.append(("ORB-Width", f"ORB {range_adr:.2f}x ADR"))
+
+            if not fail_pairs:
+                passed.append(entry)
+            else:
+                # Count each dropped stock once under its primary failure key
+                drop_counts[fail_pairs[0][0]] += 1
+                entry["reject_reason"] = ", ".join(msg for _, msg in fail_pairs)
+                runners_up.append(entry)
+
+                # Surface clean, aligned, unobstructed stretched leaders for VWAP pullback watch
+                only_stretched = all(k in ("ADR-Move", "ORB-Width") for k, _ in fail_pairs)
+                if only_stretched and has_atp:
+                    vwap_watch_pool.append(entry)
+        elif turnover >= MIN_TURNOVER_INR and 0.75 <= abs(chg_pct) <= MAX_ABS_CHG_PCT:
+            core_misses = []
+            if adr_pct < MIN_ADR_PCT:
+                core_misses.append(f"ADR < {MIN_ADR_PCT}%")
+            if tod_rvol < MIN_TOD_RVOL:
+                core_misses.append(f"RVOL < {MIN_TOD_RVOL}x")
+            if abs(chg_pct) < MIN_ABS_CHG_PCT:
+                core_misses.append(f"Chg < {MIN_ABS_CHG_PCT}%")
+            entry["reject_reason"] = ", ".join(core_misses) or "Core filter"
             runners_up.append(entry)
 
     passed.sort(key=lambda x: x["tod_rvol"], reverse=True)
-    runners_up.sort(key=lambda x: x["tod_rvol"], reverse=True)
+    vwap_watch_pool.sort(key=lambda x: x["tod_rvol"], reverse=True)
+    runners_up.sort(key=lambda x: (0 if x["core_ok"] else 1, -x["tod_rvol"]))
 
+    selected, sector_skipped = select_diversified(passed, TOP_N, MAX_PER_INDUSTRY)
+    drop_counts["Sector-dup"] = sector_skipped
+
+    vwap_watch, _ = select_diversified(vwap_watch_pool, VWAP_WATCH_N, MAX_PER_INDUSTRY)
+    vwap_syms = {r["symbol"] for r in vwap_watch}
+    runners_up_clean = [r for r in runners_up if r["symbol"] not in vwap_syms]
+
+    equities_fetched = len(quotes) - (1 if benchmark_fetched else 0)
     msg = format_alert(
         scan_dt=scan_dt,
-        passed=passed[:TOP_N],
-        runners_up=runners_up[:3],
-        total_fetched=len(quotes),
+        benchmark=benchmark_info,
+        selected=selected,
+        total_qualified=len(passed),
+        vwap_watch=vwap_watch,
+        runners_up=runners_up_clean[:3],
+        drop_counts=drop_counts,
+        total_fetched=max(equities_fetched, 0),
         unfetched_count=len(unfetched),
         pdh_date_str=pdh_date_str,
         pdh_is_stale=pdh_is_stale,
+        rvol_aligned=rvol_aligned_any,
+        is_orb_window=is_orb_window,
     )
     print(msg)
     send_telegram(msg)
