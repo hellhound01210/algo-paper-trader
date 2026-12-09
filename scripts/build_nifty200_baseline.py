@@ -23,17 +23,37 @@ SCRIP_MASTER_URLS = [
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
 ]
 
-CANDLE_PACE_SEC = 1.1  # Defensive pacing (~40-50 req/min incl. latency)
-LOOKBACK_CALENDAR_DAYS = 40  # Safely under FIVE_MINUTE (100d) & ONE_DAY (2000d) caps
+BENCHMARK_SYMBOL = "NIFTYBEES"
+CANDLE_PACE_SEC = 1.1       # Defensive pacing (~40-50 req/min incl. latency)
+LOOKBACK_CALENDAR_DAYS = 40 # Safely under FIVE_MINUTE (100d) & ONE_DAY (2000d) caps
+
+# 27 five-minute bar opens: 09:15 .. 11:25 (covering 09:30 .. 11:30 cumulative checkpoints)
+_SLOT_BASE = datetime(2000, 1, 1, 9, 15)
+MORNING_BAR_OPENS = [(_SLOT_BASE + timedelta(minutes=5 * i)).strftime("%H:%M") for i in range(27)]
 
 
-def extract_eq_symbols(df: pd.DataFrame) -> list[str]:
-    if "Series" in df.columns:
-        df = df[df["Series"].astype(str).str.strip().str.upper() == "EQ"]
-    return df["Symbol"].dropna().astype(str).str.strip().drop_duplicates().tolist()
+def extract_eq_constituents(df: pd.DataFrame) -> list[tuple[str, str]]:
+    """Returns list of (symbol, industry) for EQ series constituents."""
+    work = df.copy()
+    if "Series" in work.columns:
+        work = work[work["Series"].astype(str).str.strip().str.upper() == "EQ"]
+
+    ind_col = next((c for c in work.columns if c.strip().lower() == "industry"), None)
+    seen: set[str] = set()
+    items: list[tuple[str, str]] = []
+
+    for _, row in work.iterrows():
+        sym = str(row.get("Symbol", "")).strip()
+        if not sym or sym.lower() == "nan" or sym in seen:
+            continue
+        seen.add(sym)
+        raw_ind = str(row.get(ind_col, "")).strip() if ind_col else ""
+        industry = raw_ind if raw_ind and raw_ind.lower() != "nan" else "Unknown"
+        items.append((sym, industry))
+    return items
 
 
-def fetch_nifty200_symbols() -> list[str]:
+def fetch_nifty200_constituents() -> list[tuple[str, str]]:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -49,17 +69,17 @@ def fetch_nifty200_symbols() -> list[str]:
         if "Symbol" in df.columns and len(df) >= 180:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             df.to_csv(LOCAL_CONSTITUENTS_CSV, index=False)
-            symbols = extract_eq_symbols(df)
-            print(f"Loaded {len(symbols)} NIFTY 200 EQ symbols from niftyindices.com")
-            return symbols
+            items = extract_eq_constituents(df)
+            print(f"Loaded {len(items)} NIFTY 200 EQ symbols (+ industry) from niftyindices.com")
+            return items
     except Exception as exc:
         print(f"Warning: live NIFTY 200 fetch failed ({exc}); checking local fallback...")
 
     if LOCAL_CONSTITUENTS_CSV.exists():
         df = pd.read_csv(LOCAL_CONSTITUENTS_CSV)
-        symbols = extract_eq_symbols(df)
-        print(f"Loaded {len(symbols)} NIFTY 200 EQ symbols from {LOCAL_CONSTITUENTS_CSV}")
-        return symbols
+        items = extract_eq_constituents(df)
+        print(f"Loaded {len(items)} NIFTY 200 EQ symbols (+ industry) from {LOCAL_CONSTITUENTS_CSV}")
+        return items
 
     raise RuntimeError(
         "Could not fetch ind_nifty200list.csv and no local fallback found at data/ind_nifty200list.csv."
@@ -171,15 +191,41 @@ def compute_metrics(daily_rows: list, five_min_rows: list, exclude_today: bool, 
     latest = ddf.iloc[-1]
 
     med_15m_vol = 0.0
+    tod_vol_map: dict[str, int] = {}
+
     if five_min_rows:
         fdf = pd.DataFrame(five_min_rows, columns=["ts", "o", "h", "l", "c", "v"])
         fdf["ts"] = pd.to_datetime(fdf["ts"])
         if exclude_today:
             fdf = fdf[fdf["ts"].dt.date < today_date]
-        opening_bars = fdf[fdf["ts"].dt.strftime("%H:%M").isin(["09:15", "09:20", "09:25"])]
-        daily_15m = opening_bars.groupby(opening_bars["ts"].dt.date)["v"].sum().tail(20)
-        if len(daily_15m) >= 5:
-            med_15m_vol = float(daily_15m.median())
+
+        fdf["date"] = fdf["ts"].dt.date
+        fdf["hhmm"] = fdf["ts"].dt.strftime("%H:%M")
+        morning = fdf[fdf["hhmm"].isin(MORNING_BAR_OPENS)]
+
+        if not morning.empty:
+            piv = (
+                morning.pivot_table(
+                    index="date",
+                    columns="hhmm",
+                    values="v",
+                    aggfunc="sum",
+                    fill_value=0.0,
+                )
+                .reindex(columns=MORNING_BAR_OPENS, fill_value=0.0)
+                .sort_index()
+            )
+            cum = piv.cumsum(axis=1)
+            cum = cum[cum["09:25"] > 0].tail(20)
+
+            if len(cum) >= 5:
+                med_series = cum.median(axis=0)
+                med_15m_vol = float(med_series["09:25"])
+                # Key = checkpoint clock time (e.g. "09:30" = sum of 09:15, 09:20, 09:25)
+                for idx in range(2, len(MORNING_BAR_OPENS)):
+                    bar_open = MORNING_BAR_OPENS[idx]
+                    end_label = (_SLOT_BASE + timedelta(minutes=5 * (idx + 1))).strftime("%H:%M")
+                    tod_vol_map[end_label] = int(round(float(med_series[bar_open])))
 
     if med_15m_vol <= 0:
         return None
@@ -190,12 +236,13 @@ def compute_metrics(daily_rows: list, five_min_rows: list, exclude_today: bool, 
         "prev_close": round(float(latest["c"]), 2),
         "adr_pct": round(float(adr_pct), 2),
         "med_15m_vol": int(round(med_15m_vol)),
+        "tod_vol_json": json.dumps(tod_vol_map, separators=(",", ":")),
         "last_candle_date": str(latest["ts"].date()),
     }
 
 
 def main() -> None:
-    symbols = fetch_nifty200_symbols()
+    constituents = fetch_nifty200_constituents()
     token_map = fetch_scrip_master()
     smart_api = login_smartapi()
 
@@ -210,7 +257,7 @@ def main() -> None:
     records = []
     skipped = []
 
-    for idx, sym in enumerate(symbols, start=1):
+    for idx, (sym, industry) in enumerate(constituents, start=1):
         if sym not in token_map:
             skipped.append(f"{sym} (no NSE -EQ token)")
             continue
@@ -226,6 +273,8 @@ def main() -> None:
                     "symbol": sym,
                     "trading_symbol": tsym,
                     "token": token,
+                    "industry": industry,
+                    "is_benchmark": False,
                     **metrics,
                     "updated_at_ist": now_ist.strftime("%Y-%m-%d %H:%M IST"),
                 }
@@ -233,15 +282,39 @@ def main() -> None:
         else:
             skipped.append(f"{sym} (insufficient candle data)")
 
-        if idx % 25 == 0 or idx == len(symbols):
-            print(f"Processed {idx}/{len(symbols)} stocks | Valid: {len(records)} | Skipped: {len(skipped)}")
+        if idx % 25 == 0 or idx == len(constituents):
+            print(f"Processed {idx}/{len(constituents)} stocks | Valid: {len(records)} | Skipped: {len(skipped)}")
 
     if len(records) < 150:
         raise RuntimeError(f"Too few valid NIFTY 200 baselines ({len(records)}). Aborting save.")
 
+    # Append NIFTYBEES benchmark row for live market ATP / ORB context
+    if BENCHMARK_SYMBOL in token_map:
+        b_tsym, b_token = token_map[BENCHMARK_SYMBOL]
+        b_daily = get_candles_with_retry(smart_api, b_token, "ONE_DAY", from_str, to_str)
+        b_5m = get_candles_with_retry(smart_api, b_token, "FIVE_MINUTE", from_str, to_str)
+        b_metrics = compute_metrics(b_daily, b_5m, exclude_today, now_ist.date())
+        if b_metrics:
+            records.append(
+                {
+                    "symbol": BENCHMARK_SYMBOL,
+                    "trading_symbol": b_tsym,
+                    "token": b_token,
+                    "industry": "__BENCHMARK__",
+                    "is_benchmark": True,
+                    **b_metrics,
+                    "updated_at_ist": now_ist.strftime("%Y-%m-%d %H:%M IST"),
+                }
+            )
+            print(f"Added benchmark row: {b_tsym} (token {b_token}).")
+        else:
+            print(f"Warning: could not compute benchmark metrics for {BENCHMARK_SYMBOL}.")
+    else:
+        print(f"Warning: {BENCHMARK_SYMBOL}-EQ not found in scrip master.")
+
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(records).to_csv(BASELINE_CSV, index=False)
-    print(f"Saved {len(records)} baselines to {BASELINE_CSV}.")
+    print(f"Saved {len(records)} total rows to {BASELINE_CSV}.")
     if skipped:
         print("Skipped sample:", skipped[:15])
     # Intentionally not calling terminateSession() to avoid logging out other scripts sharing this client ID.
