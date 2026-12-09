@@ -1,9 +1,6 @@
 name: ORVWB Morning T-RVOL Scanner
 
 on:
-  schedule:
-    # Triggers Mon-Fri 09:10 IST (03:40 UTC) to absorb GitHub cron jitter; sleeps until 09:30:05 IST
-    - cron: '40 3 * * 1-5'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -12,7 +9,7 @@ on:
         default: false
         type: boolean
       no_wait:
-        description: 'Skip waiting until 09:30:05 IST'
+        description: 'Skip waiting until 09:33:00 IST'
         required: false
         default: false
         type: boolean
@@ -42,11 +39,9 @@ jobs:
           cache: 'pip'
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Run 09:30 IST Live T-RVOL Scan
+      - name: Run 09:33 IST Live T-RVOL Scan
         env:
           PYTHONUNBUFFERED: '1'
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
@@ -56,13 +51,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_ID }}
         run: |
-          FLAGS="--mode live-scan --target-time 09:30:05"
+          FLAGS="--mode live-scan --target-time 09:33:00"
           if [ "${{ inputs.dry_run }}" = "true" ]; then FLAGS="$FLAGS --dry-run"; fi
           if [ "${{ inputs.no_wait }}" = "true" ]; then FLAGS="$FLAGS --no-wait"; fi
           python orvwb_screener.py $FLAGS
 
       - name: Commit and Push Daily Screener & History CSVs
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ inputs.dry_run != true && inputs.dry_run != 'true' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
