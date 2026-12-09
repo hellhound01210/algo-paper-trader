@@ -4,3 +4,5 @@ pyotp
 smartapi-python
 websocket-client
 logzero
+requests
+pycryptodome
