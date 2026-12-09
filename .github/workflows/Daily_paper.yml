@@ -1,0 +1,73 @@
+name: ORVWB v6 Daily EOD Paper Trader
+
+on:
+  schedule:
+    # Mon-Fri 15:20 IST (09:50 UTC) — after 15:00 CAS exit, before 16:15 TOD baseline builder
+    - cron: '50 9 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      allow_stale:
+        description: 'Allow running on a non-today screener CSV'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: orvwb-eod-paper-trader
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run-eod-paper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run ORVWB v6 EOD Single-Pass Bot
+        env:
+          PYTHONUNBUFFERED: '1'
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          FLAGS=""
+          if [ "${{ inputs.allow_stale }}" = "true" ]; then FLAGS="--allow-stale"; fi
+          python orvwb_bot.py $FLAGS
+
+      - name: Commit Updated Ledger
+        run: |
+          if [ -s ORVWB_v6_Elite_Ledger.csv ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ORVWB_v6_Elite_Ledger.csv
+            if ! git diff --staged --quiet; then
+              git commit -m "EOD ORVWB v6 ledger update"
+              for attempt in 1 2 3; do
+                git pull --rebase --autostash origin main && git push && exit 0
+                echo "Push attempt $attempt failed; retrying in 5s..."
+                sleep 5
+              done
+              exit 1
+            fi
+          fi
