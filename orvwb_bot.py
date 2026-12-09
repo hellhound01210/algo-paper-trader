@@ -14,6 +14,7 @@ import pyotp
 from SmartApi import SmartConnect
 
 LEDGER_FILE = "ORVWB_v6_Elite_Ledger.csv"
+TRVOL_LEDGER_FILE = "ORVWB_TRVOL_Paper_Ledger.csv"
 SCREENER_FILE = "ORVWB_Screener_Ranked.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
 LOOKBACK_DAYS = 99
@@ -22,8 +23,9 @@ MIN_SHARE_PRICE = 100.0
 MAX_SHARE_PRICE = 15000.0  # Ensures >= 3 shares on ₹50k for a valid 35/65 TP1 split
 MAX_SPLIT_GAP = 0.25       # Guard against unadjusted corporate-action / split jumps
 
-# Immutable Paper-Trading Window Start Date (prevents survivorship & lookahead bias across screener rotations)
+# Separate paper-trading start dates so T-RVOL metrics stay clean from Day 1
 PAPER_TRADE_START_DATE = "2026-11-10"
+TRVOL_PAPER_START_DATE = "2026-12-10"
 
 # Master Switch: Keep False during shadow-live paper trading
 LIVE_ORDER_EXECUTION = False
@@ -57,6 +59,7 @@ WATCHLIST: list = []
 WATCHLIST_SOURCE: str = "Uninitialized"
 WATCHLIST_RANK: dict = {}
 IS_TRVOL_MODE: bool = False
+SCAN_TIME_IST: str = ""
 
 PSU_GRINDERS = ["SBIN", "BANKBARODA", "PNB", "CANBK", "NTPC", "POWERGRID", "COALINDIA"]
 
@@ -75,43 +78,77 @@ TIER_PRIORITY_MAP = {
 }
 
 
+def get_active_ledger_file(is_trvol_mode: bool | None = None) -> str:
+    mode = IS_TRVOL_MODE if is_trvol_mode is None else is_trvol_mode
+    return TRVOL_LEDGER_FILE if mode else LEDGER_FILE
+
+
+def get_active_paper_start_date(is_trvol_mode: bool | None = None) -> str:
+    mode = IS_TRVOL_MODE if is_trvol_mode is None else is_trvol_mode
+    return TRVOL_PAPER_START_DATE if mode else PAPER_TRADE_START_DATE
+
+
+def compute_causal_entry_start_hhmm(scan_time_str: str) -> str:
+    """Returns earliest 5m bar HH:MM whose close time (bar + 5m) is strictly after scan_time_str."""
+    if not scan_time_str or str(scan_time_str).strip().lower() == "nan":
+        return "09:30"
+    try:
+        parts = [int(p) for p in str(scan_time_str).strip().split(":")]
+        scan_sec = parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
+    except Exception:
+        return "09:30"
+
+    # 09:30 bar closes at 09:35:00 -> valid only if scan completed strictly before 09:35:00
+    for total_min in range(9 * 60 + 30, 10 * 60 + 20, 5):
+        bar_close_sec = (total_min + 5) * 60
+        if bar_close_sec > scan_sec:
+            return f"{total_min // 60:02d}:{total_min % 60:02d}"
+    return "99:99"  # Scan occurred after entry window closed
+
+
 def load_dynamic_watchlist(
     default_list: list,
     max_stocks: int = MAX_WATCHLIST_STOCKS,
     allow_stale: bool = False,
-) -> tuple[list, str, bool]:
+) -> tuple[list, str, bool, str]:
     fallback = default_list[:max_stocks]
     if not os.path.exists(SCREENER_FILE):
-        return fallback, f"Fallback Default ({len(fallback)} NSE; screener CSV missing)", False
+        return fallback, f"Fallback Default ({len(fallback)} NSE; screener CSV missing)", False, ""
     try:
         scr = pd.read_csv(SCREENER_FILE)
         if scr.empty or "Quality_Gate" not in scr.columns:
-            return fallback, f"Fallback Default ({len(fallback)} NSE; invalid screener CSV)", False
+            return fallback, f"Fallback Default ({len(fallback)} NSE; invalid screener CSV)", False, ""
 
-        # Live T-RVOL Screener schema
+        # Live T-RVOL Screener schema (orvwb_screener.py is single source of truth for thresholds)
         if "T_RVOL" in scr.columns:
             now_ist = datetime.now(IST)
             today_str = now_ist.strftime("%Y-%m-%d")
             scan_date = str(scr["Scan_Date"].iloc[0]) if "Scan_Date" in scr.columns else "unknown"
+            scan_time_str = (
+                str(scr["Scan_Time_IST"].iloc[0]).strip()
+                if "Scan_Time_IST" in scr.columns and pd.notna(scr["Scan_Time_IST"].iloc[0])
+                else ""
+            )
 
             # Fail closed on weekdays if today's morning T-RVOL scan did not run
             if now_ist.weekday() < 5 and scan_date != today_str and not allow_stale:
-                return [], f"T-RVOL Screener STALE ({scan_date} != {today_str}; standing down)", True
+                return [], f"T-RVOL Screener STALE ({scan_date} != {today_str}; standing down)", True, ""
 
-            req_flow = (
-                pd.to_numeric(scr["Req_Turnover_Cr"], errors="coerce").fillna(5.0)
-                if "Req_Turnover_Cr" in scr.columns
-                else 5.0
+            scr_eval = scr.copy()
+            scr_eval["_trvol_num"] = pd.to_numeric(scr_eval["T_RVOL"], errors="coerce")
+            scr_eval["_flow_num"] = (
+                pd.to_numeric(scr_eval["Morning_Turnover_Cr"], errors="coerce").fillna(0.0)
+                if "Morning_Turnover_Cr" in scr_eval.columns
+                else 0.0
             )
             passed = (
-                scr[
-                    (scr["Quality_Gate"] == "PASS")
-                    & (pd.to_numeric(scr["T_RVOL"], errors="coerce") >= 1.50)
-                    & (pd.to_numeric(scr["Morning_Turnover_Cr"], errors="coerce") >= req_flow)
-                    & (scr["Ticker"].astype(str).str.endswith(".NSE"))
-                    & (~scr["Ticker"].astype(str).str.startswith("IDEA."))
+                scr_eval[
+                    (scr_eval["Quality_Gate"] == "PASS")
+                    & (scr_eval["_trvol_num"].notna())
+                    & (scr_eval["Ticker"].astype(str).str.endswith(".NSE"))
+                    & (~scr_eval["Ticker"].astype(str).str.startswith("IDEA."))
                 ]
-                .sort_values(by=["T_RVOL", "Morning_Turnover_Cr"], ascending=[False, False])
+                .sort_values(by=["_trvol_num", "_flow_num"], ascending=[False, False])
                 .head(max_stocks)
             )
             dynamic_list = []
@@ -120,7 +157,13 @@ def load_dynamic_watchlist(
                     sym, exch = ticker_str.split(".", 1)
                     dynamic_list.append({"symbol": sym.strip(), "exchange": exch.strip(), "token": None})
             stale_note = " | STALE-OVERRIDE" if (now_ist.weekday() < 5 and scan_date != today_str) else ""
-            return dynamic_list, f"T-RVOL Screener ({len(dynamic_list)} NSE | {scan_date}{stale_note})", True
+            time_note = f" @ {scan_time_str}" if scan_time_str else ""
+            return (
+                dynamic_list,
+                f"T-RVOL Screener ({len(dynamic_list)} NSE | {scan_date}{time_note}{stale_note})",
+                True,
+                scan_time_str,
+            )
 
         # Legacy 99-day audited CSV fallback
         sort_cols = [c for c in ("Composite_Score_INR", "Profit_Factor", "Recent_45d_PnL_INR") if c in scr.columns]
@@ -147,15 +190,15 @@ def load_dynamic_watchlist(
                 sym, exch = ticker_str.split(".", 1)
                 dynamic_list.append({"symbol": sym.strip(), "exchange": exch.strip(), "token": None})
 
-        return dynamic_list, f"Legacy Screener CSV ({len(dynamic_list)} NSE)", False
+        return dynamic_list, f"Legacy Screener CSV ({len(dynamic_list)} NSE)", False, ""
     except Exception as e:
         print(f"⚠️ Error loading dynamic watchlist ({e}). Using fallback watchlist.")
-        return fallback, f"Fallback Default ({len(fallback)} NSE; read error)", False
+        return fallback, f"Fallback Default ({len(fallback)} NSE; read error)", False, ""
 
 
 def init_watchlist(allow_stale: bool = False):
-    global WATCHLIST, WATCHLIST_SOURCE, WATCHLIST_RANK, IS_TRVOL_MODE
-    WATCHLIST, WATCHLIST_SOURCE, IS_TRVOL_MODE = load_dynamic_watchlist(
+    global WATCHLIST, WATCHLIST_SOURCE, WATCHLIST_RANK, IS_TRVOL_MODE, SCAN_TIME_IST
+    WATCHLIST, WATCHLIST_SOURCE, IS_TRVOL_MODE, SCAN_TIME_IST = load_dynamic_watchlist(
         DEFAULT_WATCHLIST, max_stocks=MAX_WATCHLIST_STOCKS, allow_stale=allow_stale
     )
     WATCHLIST_RANK = {
@@ -239,12 +282,14 @@ def merge_ledger_with_paper_lock(
     today_str: str,
     is_trvol_mode: bool = False,
 ) -> pd.DataFrame:
-    if not os.path.exists(LEDGER_FILE):
+    ledger_file = get_active_ledger_file(is_trvol_mode)
+
+    if not os.path.exists(ledger_file):
         if is_trvol_mode and not new_df.empty:
             return new_df[new_df["Date"].astype(str) == today_str].copy()
         return new_df.copy()
 
-    old_df = pd.read_csv(LEDGER_FILE)
+    old_df = pd.read_csv(ledger_file)
     if old_df.empty:
         if is_trvol_mode and not new_df.empty:
             return new_df[new_df["Date"].astype(str) == today_str].copy()
@@ -256,17 +301,30 @@ def merge_ledger_with_paper_lock(
 
     old_dates = old_df["Date"].astype(str)
     old_is_open = old_df["Status"].astype(str).str.startswith("OPEN")
-    open_dates = set(old_dates[old_is_open])
+    open_keys = set(zip(old_dates[old_is_open], old_df.loc[old_is_open, "Ticker"].astype(str)))
 
     if is_trvol_mode:
-        # Never pollute past ledger dates with backtests of today's rotating T-RVOL picks
-        kept_old = old_df[(old_dates != today_str) & (~old_is_open)].copy()
+        # Never backfill past dates with today's rotating T-RVOL picks, and only overwrite prior OPEN rows if replaced
         if not new_df.empty:
             new_dates = new_df["Date"].astype(str)
-            filtered_new = new_df[(new_dates == today_str) | (new_dates.isin(open_dates))].copy()
+            new_pairs = list(zip(new_dates, new_df["Ticker"].astype(str)))
+            keep_new_mask = (new_dates == today_str) | pd.Series(
+                [p in open_keys for p in new_pairs], index=new_df.index
+            )
+            filtered_new = new_df[keep_new_mask].copy()
         else:
             filtered_new = pd.DataFrame()
+
+        replaced_keys = (
+            set(zip(filtered_new["Date"].astype(str), filtered_new["Ticker"].astype(str)))
+            if not filtered_new.empty
+            else set()
+        )
+        old_pairs = list(zip(old_dates, old_df["Ticker"].astype(str)))
+        is_replaced_open = old_is_open & pd.Series([p in replaced_keys for p in old_pairs], index=old_df.index)
+        kept_old = old_df[(old_dates != today_str) & (~is_replaced_open)].copy()
     else:
+        open_dates = set(old_dates[old_is_open])
         is_locked_paper = (old_dates >= PAPER_TRADE_START_DATE) & (old_dates != today_str) & (~old_is_open)
         is_active_backtest = (old_dates < PAPER_TRADE_START_DATE) & (old_df["Ticker"].isin(active_tickers))
         kept_old = old_df[is_locked_paper | is_active_backtest].copy()
@@ -459,7 +517,13 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str) -> list:
+def simulate_orvwb_v6(
+    df: pd.DataFrame,
+    symbol: str,
+    exchange: str,
+    today_str: str = "",
+    min_entry_hhmm_today: str = "09:30",
+) -> list:
     if df.empty:
         return []
     df = compute_indicators(df)
@@ -487,6 +551,9 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str) -> list:
         or_mid = (or_high + or_low) * 0.5
         or_width = or_high - or_low
 
+        bar_entry_start = (
+            min_entry_hhmm_today if (today_str and str(trade_date) == today_str) else "09:30"
+        )
         entry_end = ENTRY_END_BAR_HHMM
         active_bars = day_df.between_time("09:30", EOD_EXIT_BAR_HHMM)
         if len(active_bars) < 1:
@@ -576,7 +643,7 @@ def simulate_orvwb_v6(df: pd.DataFrame, symbol: str, exchange: str) -> list:
                     pos = 0
                     break
 
-            if pos == 0 and entry_time is None and t_str <= entry_end:
+            if pos == 0 and entry_time is None and (bar_entry_start <= t_str <= entry_end):
                 if c < MIN_SHARE_PRICE or c > MAX_SHARE_PRICE:
                     continue
 
@@ -693,7 +760,6 @@ def apply_adaptive_conviction_sizing(
         is_open_s = df["Status"].astype(str).str.startswith("OPEN")
         has_vals = df[locked_cols].notna().all(axis=1)
         if is_trvol_mode:
-            # Lock every prior day verbatim; only size/rank today (or reopened rows)
             is_frozen = (dates_s != today_str) & (~is_open_s) & has_vals
         else:
             is_frozen = (dates_s >= PAPER_TRADE_START_DATE) & (dates_s != today_str) & (~is_open_s) & has_vals
@@ -856,8 +922,15 @@ def send_telegram_text(msg: str):
 
 def send_telegram_summary(today_str: str, today_df: pd.DataFrame, combined_df: pd.DataFrame, missing_feeds: list):
     roster_count = len(WATCHLIST)
-    lines = [f"📊 <b>ORVWB v6 Command Report ({html.escape(today_str)})</b>"]
-    lines.append(f"<i>({html.escape(WATCHLIST_SOURCE)} | 09:30–10:20 Entries | 15:00 CAS Exit &amp; 0.10% RT Slip)</i>")
+    paper_start = get_active_paper_start_date(IS_TRVOL_MODE)
+    header_tag = "ORVWB T-RVOL" if IS_TRVOL_MODE else "ORVWB v6"
+    entry_start = compute_causal_entry_start_hhmm(SCAN_TIME_IST) if IS_TRVOL_MODE else "09:30"
+    entry_window_txt = "Closed (Late Scan)" if entry_start == "99:99" else f"{entry_start}–10:20 Entries"
+
+    lines = [f"📊 <b>{header_tag} Command Report ({html.escape(today_str)})</b>"]
+    lines.append(
+        f"<i>({html.escape(WATCHLIST_SOURCE)} | {html.escape(entry_window_txt)} | 15:00 CAS Exit &amp; 0.10% RT Slip)</i>"
+    )
 
     if today_df.empty:
         lines.append(f"• <b>Today's Action:</b> No setups triggered across the {roster_count}-stock NSE watchlist.")
@@ -879,7 +952,7 @@ def send_telegram_summary(today_str: str, today_df: pd.DataFrame, combined_df: p
         )
 
     if not combined_df.empty:
-        paper_df = combined_df[combined_df["Date"].astype(str) >= PAPER_TRADE_START_DATE]
+        paper_df = combined_df[combined_df["Date"].astype(str) >= paper_start]
         if not paper_df.empty:
             p_days = paper_df["Date"].nunique()
             p_n, p_wr, p_pf, p_1l, p_dd = _calc_window_metrics(paper_df, "Net_PnL_INR")
@@ -888,8 +961,9 @@ def send_telegram_summary(today_str: str, today_df: pd.DataFrame, combined_df: p
             p_cap_df = paper_df[p_seq <= MAX_DAILY_TRADES_CAP]
             pc_n, pc_wr, pc_pf, pc_tot, pc_dd = _calc_window_metrics(p_cap_df, "Net_PnL_Max1_50k")
 
+            win_label = "T-RVOL Paper Window" if IS_TRVOL_MODE else "Live Paper Window"
             lines.append(
-                f"\n🔒 <b>Live Paper Window (Since {PAPER_TRADE_START_DATE} | {p_days}d):</b>\n"
+                f"\n🔒 <b>{win_label} (Since {paper_start} | {p_days}d):</b>\n"
                 f"• <b>All Signals ({p_n}):</b> WR {p_wr:.1f}% | PF {p_pf:.2f} | ₹1L: ₹{p_1l:+,.2f} | ₹50k: ₹{p_50k:+,.2f}\n"
                 f"• <b>Max {MAX_DAILY_TRADES_CAP}/d @ ₹50k 1x ({pc_n}):</b> WR {pc_wr:.1f}% | PF {pc_pf:.2f} | Net: ₹{pc_tot:+,.2f} | DD: ₹{pc_dd:,.2f}"
             )
@@ -917,6 +991,8 @@ def run_single_pass(smart_api, scrip_df: pd.DataFrame, today_str: str) -> tuple:
     missing_feeds = []
     active_tickers = {f"{item['symbol']}.{item['exchange']}" for item in WATCHLIST}
     fetch_days = TRVOL_WARMUP_DAYS if IS_TRVOL_MODE else LOOKBACK_DAYS
+    ledger_file = get_active_ledger_file(IS_TRVOL_MODE)
+    causal_entry_start = compute_causal_entry_start_hhmm(SCAN_TIME_IST) if IS_TRVOL_MODE else "09:30"
 
     for item in WATCHLIST:
         sym, exch = item["symbol"], item["exchange"]
@@ -928,7 +1004,9 @@ def run_single_pass(smart_api, scrip_df: pd.DataFrame, today_str: str) -> tuple:
         if candles.empty:
             missing_feeds.append(f"{sym}.{exch}")
             continue
-        sim_trades = simulate_orvwb_v6(candles, sym, exch)
+        sim_trades = simulate_orvwb_v6(
+            candles, sym, exch, today_str=today_str, min_entry_hhmm_today=causal_entry_start
+        )
         all_new_trades.extend(sim_trades)
 
     new_df = pd.DataFrame(all_new_trades)
@@ -942,7 +1020,7 @@ def run_single_pass(smart_api, scrip_df: pd.DataFrame, today_str: str) -> tuple:
             is_trvol_mode=IS_TRVOL_MODE,
             watchlist_rank=WATCHLIST_RANK,
         )
-        combined_df.to_csv(LEDGER_FILE, index=False)
+        combined_df.to_csv(ledger_file, index=False)
         today_df = combined_df[combined_df["Date"].astype(str) == today_str]
     else:
         today_df = pd.DataFrame()
@@ -953,17 +1031,19 @@ def run_single_pass(smart_api, scrip_df: pd.DataFrame, today_str: str) -> tuple:
 def run_continuous_live_loop():
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%Y-%m-%d")
+    ledger_file = get_active_ledger_file(IS_TRVOL_MODE)
+    paper_start = get_active_paper_start_date(IS_TRVOL_MODE)
+    causal_entry_start = compute_causal_entry_start_hhmm(SCAN_TIME_IST) if IS_TRVOL_MODE else "09:30"
 
     if not WATCHLIST:
         msg = (
-            f"⏸️ <b>ORVWB v6 Stand-Down ({today_str})</b>\n"
+            f"⏸️ <b>ORVWB Stand-Down ({today_str})</b>\n"
             f"• 0 NSE stocks active ({html.escape(WATCHLIST_SOURCE)}). No trades today."
         )
         print(msg)
         send_telegram_text(msg)
         return
 
-    # Early single-pass exit on weekends or after 15:01 IST
     if now_ist.weekday() >= 5 or now_ist.strftime("%H:%M") >= "15:01":
         print(f"Weekend/post-close run detected ({today_str} | {WATCHLIST_SOURCE}). Running single pass...")
         smart_api = get_angel_session()
@@ -993,7 +1073,9 @@ def run_continuous_live_loop():
         token_cache[t_key] = (sym, exch, token)
         candles = fetch_5m_candles(smart_api, exch, token, days_back=fetch_days, drop_unclosed=True)
         if not candles.empty:
-            sim_t = simulate_orvwb_v6(candles, sym, exch)
+            sim_t = simulate_orvwb_v6(
+                candles, sym, exch, today_str=today_str, min_entry_hhmm_today=causal_entry_start
+            )
             if not IS_TRVOL_MODE:
                 historical_trades.extend([t for t in sim_t if t["Date"] != today_str])
             today_init = [t for t in sim_t if t["Date"] == today_str]
@@ -1004,20 +1086,21 @@ def run_continuous_live_loop():
             missing_feeds.append(t_key)
 
     tie_desc = "Entry Time → T-RVOL Rank" if IS_TRVOL_MODE else "Conviction Tier → Screener Rank"
+    entry_win_desc = "Closed (Late Scan)" if causal_entry_start == "99:99" else f"{causal_entry_start}–10:20 IST"
     send_telegram_text(
-        f"🟢 <b>ORVWB v6 Shadow-Live Engine Armed ({today_str})</b>\n"
+        f"🟢 <b>ORVWB Shadow-Live Engine Armed ({today_str})</b>\n"
         f"• <b>Watchlist Source:</b> {html.escape(WATCHLIST_SOURCE)} (Loaded: {len(token_cache)}/{len(WATCHLIST)})\n"
-        f"• <b>Entry Window:</b> <code>09:30–10:20 IST</code> (last 5m bar <code>{ENTRY_END_BAR_HHMM}</code>)\n"
+        f"• <b>Ledger:</b> <code>{html.escape(ledger_file)}</code> (since <code>{paper_start}</code>)\n"
+        f"• <b>Entry Window:</b> <code>{html.escape(entry_win_desc)}</code> (last 5m bar <code>{ENTRY_END_BAR_HHMM}</code>)\n"
         f"• <b>Slot #1 Tie-Breaker:</b> {tie_desc}\n"
         f"• <b>Cost Model:</b> 2026 Angel One MIS Taxes (Rounded) + 0.10% RT Slip\n"
         f"• <b>CAS-Safe EOD Cutoff:</b> <code>15:00 IST</code> (14:55 bar close)\n"
-        f"• <b>Paper Lock:</b> Immutable since <code>{PAPER_TRADE_START_DATE}</code>\n"
         f"• <b>Mode:</b> Closed-Bar 5m Live Polling (<code>09:35:15</code> – <code>15:00:15 IST</code>)"
     )
 
     alerted_states = {}
     active_tickers = {f"{item['symbol']}.{item['exchange']}" for item in WATCHLIST}
-    combined_df = pd.read_csv(LEDGER_FILE) if os.path.exists(LEDGER_FILE) else pd.DataFrame()
+    combined_df = pd.read_csv(ledger_file) if os.path.exists(ledger_file) else pd.DataFrame()
     poll_days = TRVOL_WARMUP_DAYS if IS_TRVOL_MODE else 10
 
     while True:
@@ -1043,7 +1126,9 @@ def run_continuous_live_loop():
             candles_recent = fetch_5m_candles(smart_api, exch, token, days_back=poll_days, drop_unclosed=True)
             if candles_recent.empty:
                 continue
-            sim_recent = simulate_orvwb_v6(candles_recent, sym, exch)
+            sim_recent = simulate_orvwb_v6(
+                candles_recent, sym, exch, today_str=today_str, min_entry_hhmm_today=causal_entry_start
+            )
             today_t = [t for t in sim_recent if t["Date"] == today_str]
             if today_t:
                 today_trade_cache[t_key] = today_t
@@ -1064,7 +1149,7 @@ def run_continuous_live_loop():
                 is_trvol_mode=IS_TRVOL_MODE,
                 watchlist_rank=WATCHLIST_RANK,
             )
-            combined_df.to_csv(LEDGER_FILE, index=False)
+            combined_df.to_csv(ledger_file, index=False)
             today_df = combined_df[combined_df["Date"].astype(str) == today_str]
 
             new_events = []
@@ -1115,13 +1200,13 @@ if __name__ == "__main__":
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
         if not WATCHLIST:
             msg = (
-                f"⏸️ <b>ORVWB v6 Stand-Down ({today_str})</b>\n"
+                f"⏸️ <b>ORVWB Stand-Down ({today_str})</b>\n"
                 f"• 0 NSE stocks active ({html.escape(WATCHLIST_SOURCE)}). No trades today."
             )
             print(msg)
             send_telegram_text(msg)
             sys.exit(0)
-        print(f"=== Running ORVWB v6 Single-Pass Bot ({WATCHLIST_SOURCE}) for {today_str} ===")
+        print(f"=== Running ORVWB Single-Pass Bot ({WATCHLIST_SOURCE} | Ledger: {get_active_ledger_file()}) for {today_str} ===")
         smart_api = get_angel_session()
         scrip_df = load_token_map()
         today_df, combined_df, missing_feeds = run_single_pass(smart_api, scrip_df, today_str)
