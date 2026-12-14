@@ -23,7 +23,7 @@ MIN_TOD_RVOL = 1.5
 MIN_ABS_CHG_PCT = 1.0
 MAX_ABS_CHG_PCT = 4.0
 MIN_TURNOVER_INR = 50_000_000  # Rs 5 Crore minimum turnover
-CIRCUIT_BUFFER_PCT = 0.5       # Exclude stocks within 0.5% of circuit limits
+CIRCUIT_BUFFER_PCT = 1.7       # Exclude stocks without 2R room before circuit limits
 
 # Quality Pre-Filters (prevent stretched / trapped / duplicate slots)
 REQUIRE_ATP_ALIGNMENT = True   # Longs >= ATP, Shorts <= ATP (fails closed if ATP missing)
@@ -81,15 +81,14 @@ def login_smartapi() -> SmartConnect:
     raise RuntimeError(f"SmartAPI login failed: {last_err}")
 
 
-def wait_until_scan_time(skip_wait: bool) -> None:
+def guard_early_trigger(skip_wait: bool) -> None:
+    """Exit cleanly before SmartAPI login if triggered between 08:00 and 09:05 IST."""
     if skip_wait:
-        print("skip_wait=True -> scanning immediately.")
         return
 
     now = datetime.now(IST)
     early_cutoff = now.replace(hour=8, minute=0, second=0, microsecond=0)
     wait_start = now.replace(hour=9, minute=5, second=0, microsecond=0)
-    target = now.replace(hour=9, minute=30, second=8, microsecond=0)
 
     if early_cutoff <= now < wait_start:
         msg = (
@@ -99,6 +98,16 @@ def wait_until_scan_time(skip_wait: bool) -> None:
         )
         send_telegram(msg)
         raise SystemExit(0)
+
+
+def wait_until_scan_time(skip_wait: bool) -> None:
+    if skip_wait:
+        print("skip_wait=True -> scanning immediately.")
+        return
+
+    now = datetime.now(IST)
+    wait_start = now.replace(hour=9, minute=5, second=0, microsecond=0)
+    target = now.replace(hour=9, minute=30, second=8, microsecond=0)
 
     if wait_start <= now < target:
         remaining = int((target - now).total_seconds())
@@ -112,6 +121,41 @@ def wait_until_scan_time(skip_wait: bool) -> None:
         print(f"Reached scan window at {datetime.now(IST).strftime('%H:%M:%S IST')}.")
     else:
         print(f"Current IST time is {now.strftime('%H:%M:%S')} -> scanning immediately.")
+
+
+def log_tod_baseline_audit(stock_df: pd.DataFrame) -> None:
+    """Sanity-checks tod_vol_json['09:30'] alignment against med_15m_vol."""
+    if "tod_vol_json" not in stock_df.columns or "med_15m_vol" not in stock_df.columns:
+        print("TOD baseline audit: tod_vol_json or med_15m_vol column missing.")
+        return
+
+    ratios: list[float] = []
+    sample_keys: list[str] = []
+    for row in stock_df.to_dict("records"):
+        med = float(row.get("med_15m_vol") or 0.0)
+        raw = row.get("tod_vol_json")
+        if med > 0 and isinstance(raw, str) and raw.strip():
+            try:
+                tod_map = json.loads(raw)
+                if not sample_keys:
+                    sample_keys = sorted(tod_map.keys())[:4]
+                v0930 = float(tod_map.get("09:30") or 0.0)
+                if v0930 > 0:
+                    ratios.append(v0930 / med)
+            except Exception:
+                continue
+
+    if not ratios:
+        print("TOD baseline audit: no valid tod_vol_json['09:30'] entries found.")
+        return
+
+    med_ratio = float(pd.Series(ratios).median())
+    status = "OK" if 0.95 <= med_ratio <= 1.05 else "MISMATCH — check baseline builder"
+    print(
+        f"TOD baseline audit: {len(ratios)}/{len(stock_df)} symbols have 09:30 key | "
+        f"median(tod['09:30']/med_15m_vol) = {med_ratio:.3f} [{status}] | "
+        f"first keys: {sample_keys}"
+    )
 
 
 def fetch_quotes_bulk(smart_api: SmartConnect, tokens: list[str]) -> tuple[dict[str, dict], list[str]]:
@@ -382,6 +426,9 @@ def format_alert(
 def main() -> None:
     skip_wait = os.environ.get("SKIP_WAIT", "false").lower() == "true"
 
+    # Guard early manual triggers (08:00-09:05 IST) before hitting SmartAPI login
+    guard_early_trigger(skip_wait)
+
     if not BASELINE_CSV.exists():
         raise FileNotFoundError("data/nifty200_baseline.csv not found. Run Build Baseline workflow first.")
 
@@ -405,12 +452,14 @@ def main() -> None:
     if stock_df.empty:
         raise RuntimeError("No equity rows found in data/nifty200_baseline.csv.")
 
+    log_tod_baseline_audit(stock_df)
+
     now_ist = datetime.now(IST)
     latest_candle_date = pd.to_datetime(stock_df["last_candle_date"]).max().date()
     pdh_is_stale = latest_candle_date < expected_prev_trading_day(now_ist.date())
     pdh_date_str = latest_candle_date.strftime("%d %b")
 
-    # Fail-fast SmartAPI login at ~09:20
+    # Fail-fast SmartAPI login at ~09:05-09:29
     smart_api = login_smartapi()
     print(f"Pre-flight OK ({len(stock_df)} equities + {len(bench_df)} benchmark loaded, SmartAPI authenticated).")
 
@@ -486,8 +535,8 @@ def main() -> None:
         tod_rvol = vol / baseline_vol
         turnover = eff_atp * vol
 
-        near_uc = uc > 0 and ((uc - ltp) / uc * 100.0) <= CIRCUIT_BUFFER_PCT
-        near_lc = lc > 0 and ((ltp - lc) / lc * 100.0) <= CIRCUIT_BUFFER_PCT
+        near_uc = uc > 0 and ((uc - ltp) / ltp * 100.0) <= CIRCUIT_BUFFER_PCT
+        near_lc = lc > 0 and ((ltp - lc) / ltp * 100.0) <= CIRCUIT_BUFFER_PCT
         if near_uc or near_lc:
             continue
 
