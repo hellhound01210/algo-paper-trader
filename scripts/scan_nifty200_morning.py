@@ -23,7 +23,7 @@ MIN_TOD_RVOL = 1.5
 MIN_ABS_CHG_PCT = 1.0
 MAX_ABS_CHG_PCT = 4.0
 MIN_TURNOVER_INR = 50_000_000  # Rs 5 Crore minimum turnover
-CIRCUIT_BUFFER_PCT = 1.7       # Exclude stocks without 2R room before circuit limits
+CIRCUIT_BUFFER_PCT = 1.7       # Exclude stocks without 2R room from ORH/ORL before circuit limits
 
 # Quality Pre-Filters (prevent stretched / trapped / duplicate slots)
 REQUIRE_ATP_ALIGNMENT = True   # Longs >= ATP, Shorts <= ATP (fails closed if ATP missing)
@@ -123,39 +123,48 @@ def wait_until_scan_time(skip_wait: bool) -> None:
         print(f"Current IST time is {now.strftime('%H:%M:%S')} -> scanning immediately.")
 
 
-def log_tod_baseline_audit(stock_df: pd.DataFrame) -> None:
-    """Sanity-checks tod_vol_json['09:30'] alignment against med_15m_vol."""
-    if "tod_vol_json" not in stock_df.columns or "med_15m_vol" not in stock_df.columns:
-        print("TOD baseline audit: tod_vol_json or med_15m_vol column missing.")
-        return
+def expected_prev_trading_day(today_date: date) -> date:
+    wd = today_date.weekday()
+    if wd == 0:
+        return today_date - timedelta(days=3)
+    if wd == 6:
+        return today_date - timedelta(days=2)
+    return today_date - timedelta(days=1)
 
-    ratios: list[float] = []
-    sample_keys: list[str] = []
-    for row in stock_df.to_dict("records"):
-        med = float(row.get("med_15m_vol") or 0.0)
-        raw = row.get("tod_vol_json")
-        if med > 0 and isinstance(raw, str) and raw.strip():
-            try:
-                tod_map = json.loads(raw)
-                if not sample_keys:
-                    sample_keys = sorted(tod_map.keys())[:4]
-                v0930 = float(tod_map.get("09:30") or 0.0)
-                if v0930 > 0:
-                    ratios.append(v0930 / med)
-            except Exception:
-                continue
 
-    if not ratios:
-        print("TOD baseline audit: no valid tod_vol_json['09:30'] entries found.")
-        return
+def audit_baseline_dates(
+    stock_df: pd.DataFrame,
+    today_date: date,
+) -> tuple[str, int, int, pd.Timestamp]:
+    """Audits last_candle_date uniformity and catches partial/mixed EOD baseline builds."""
+    expected_prev = expected_prev_trading_day(today_date)
+    expected_ts = pd.Timestamp(expected_prev)
+    parsed_ts = pd.to_datetime(stock_df["last_candle_date"], errors="coerce").dt.normalize()
+    stale_mask = parsed_ts.isna() | (parsed_ts < expected_ts)
 
-    med_ratio = float(pd.Series(ratios).median())
-    status = "OK" if 0.95 <= med_ratio <= 1.05 else "MISMATCH — check baseline builder"
+    total_rows = len(stock_df)
+    stale_count = int(stale_mask.sum())
+    valid_ts = parsed_ts.dropna()
+
+    if not valid_ts.empty:
+        min_d = valid_ts.min().date()
+        max_d = valid_ts.max().date()
+        unique_dates = int(valid_ts.nunique())
+        date_span = (
+            max_d.strftime("%d %b")
+            if min_d == max_d
+            else f"{min_d.strftime('%d %b')}–{max_d.strftime('%d %b')}"
+        )
+    else:
+        unique_dates = 0
+        date_span = "Unknown"
+
+    status = "OK" if stale_count == 0 and unique_dates == 1 else "CHECK"
     print(
-        f"TOD baseline audit: {len(ratios)}/{len(stock_df)} symbols have 09:30 key | "
-        f"median(tod['09:30']/med_15m_vol) = {med_ratio:.3f} [{status}] | "
-        f"first keys: {sample_keys}"
+        f"Baseline date audit: {total_rows} symbols | dates={date_span} "
+        f"(unique={unique_dates}) | stale(<{expected_prev.strftime('%d %b')})={stale_count} [{status}]"
     )
+    return date_span, stale_count, total_rows, expected_ts
 
 
 def fetch_quotes_bulk(smart_api: SmartConnect, tokens: list[str]) -> tuple[dict[str, dict], list[str]]:
@@ -201,15 +210,6 @@ def fetch_quotes_bulk(smart_api: SmartConnect, tokens: list[str]) -> tuple[dict[
         unfetched_all, smart_api = _run_batches(unfetched_all, smart_api)
 
     return fetched_map, unfetched_all
-
-
-def expected_prev_trading_day(today_date: date) -> date:
-    wd = today_date.weekday()
-    if wd == 0:
-        return today_date - timedelta(days=3)
-    if wd == 6:
-        return today_date - timedelta(days=2)
-    return today_date - timedelta(days=1)
 
 
 def get_tod_baseline_vol(row: dict, scan_dt: datetime) -> tuple[float, bool]:
@@ -314,7 +314,8 @@ def format_alert(
     total_fetched: int,
     unfetched_count: int,
     pdh_date_str: str,
-    pdh_is_stale: bool,
+    stale_count: int,
+    total_baseline: int,
     rvol_aligned: bool,
     is_orb_window: bool,
 ) -> str:
@@ -330,7 +331,6 @@ def format_alert(
 
     range_label = "15m ORB" if is_orb_window else f"Session ({scan_dt.strftime('%H:%M')})"
     range_short = "ORB" if is_orb_window else "Rng"
-    pdh_label = f"PDL/PDH ({pdh_date_str})" if pdh_is_stale else "PDL/PDH"
 
     warnings = []
     if not in_market_hours:
@@ -339,8 +339,12 @@ def format_alert(
         warnings.append("RVOL outside 09:30-11:32 curve (vs 09:30 median)")
     if not is_orb_window:
         warnings.append("ORB-width cap skipped outside 09:30-09:32")
-    if pdh_is_stale:
-        warnings.append(f"PDH/PDL from {pdh_date_str} (run Baseline workflow after 16:00)")
+    if stale_count >= total_baseline and total_baseline > 0:
+        warnings.append(f"PDH/PDL from {pdh_date_str} (run Baseline workflow after 16:30)")
+    elif stale_count > 0:
+        warnings.append(
+            f"Mixed/stale PDH/PDL: {stale_count}/{total_baseline} symbols ({pdh_date_str}; re-run Baseline after 16:30)"
+        )
     if unfetched_count > 0:
         warnings.append(f"{unfetched_count} symbols unfetched")
 
@@ -382,13 +386,14 @@ def format_alert(
                 else "ATP N/A"
             )
             ind_tag = f" [{html.escape(r['industry'])}]" if r["industry"] != "Unknown" else ""
+            row_pdh_lbl = f"PDL/PDH ({r['stale_date']})" if r.get("stale_date") else "PDL/PDH"
             lines.append(
                 f"{idx}. {side} <b>{html.escape(r['symbol'])}</b>{ind_tag} | "
                 f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%)\n"
                 f"   RVOL: <b>{r['tod_rvol']:.2f}x</b> | ADR: {r['adr_pct']:.1f}% "
                 f"(Move {r['move_adr']:.2f}x | {range_short} {r['range_adr']:.2f}x) | TO: ₹{r['turnover_cr']:.1f}Cr\n"
                 f"   {atp_str} | {range_label}: ₹{r['low']:,.2f}–₹{r['high']:,.2f}\n"
-                f"   {pdh_label}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f} ({html.escape(r['runway_note'])})"
+                f"   {row_pdh_lbl}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f} ({html.escape(r['runway_note'])})"
             )
     else:
         lines.append("<b>No stocks met all strict ORB quality criteria.</b>")
@@ -452,12 +457,8 @@ def main() -> None:
     if stock_df.empty:
         raise RuntimeError("No equity rows found in data/nifty200_baseline.csv.")
 
-    log_tod_baseline_audit(stock_df)
-
     now_ist = datetime.now(IST)
-    latest_candle_date = pd.to_datetime(stock_df["last_candle_date"]).max().date()
-    pdh_is_stale = latest_candle_date < expected_prev_trading_day(now_ist.date())
-    pdh_date_str = latest_candle_date.strftime("%d %b")
+    pdh_date_str, stale_count, total_baseline, expected_ts = audit_baseline_dates(stock_df, now_ist.date())
 
     # Fail-fast SmartAPI login at ~09:05-09:29
     smart_api = login_smartapi()
@@ -535,17 +536,29 @@ def main() -> None:
         tod_rvol = vol / baseline_vol
         turnover = eff_atp * vol
 
-        near_uc = uc > 0 and ((uc - ltp) / ltp * 100.0) <= CIRCUIT_BUFFER_PCT
-        near_lc = lc > 0 and ((ltp - lc) / ltp * 100.0) <= CIRCUIT_BUFFER_PCT
-        if near_uc or near_lc:
-            continue
-
         is_long = chg_pct > 0
+        if is_long:
+            ref_hi = max(high, ltp)
+            if uc > 0 and ((uc - ref_hi) / ref_hi * 100.0) <= CIRCUIT_BUFFER_PCT:
+                continue
+        else:
+            ref_lo = min(low, ltp) if low > 0 else ltp
+            if lc > 0 and ((ref_lo - lc) / ref_lo * 100.0) <= CIRCUIT_BUFFER_PCT:
+                continue
+
         move_adr = abs(chg_pct) / adr_pct
         range_pct = (high - low) / prev_close * 100.0 if high >= low else 0.0
         range_adr = range_pct / adr_pct
         atp_ok = has_atp and ((ltp >= atp) if is_long else (ltp <= atp))
         runway_ok, runway_note = check_level_runway(is_long, high, low, pdh, pdl, is_orb_window)
+
+        row_ts = pd.to_datetime(row.get("last_candle_date"), errors="coerce")
+        if pd.isna(row_ts):
+            row_stale_date = "Unknown"
+        elif row_ts.normalize() < expected_ts:
+            row_stale_date = row_ts.strftime("%d %b")
+        else:
+            row_stale_date = ""
 
         entry = {
             "symbol": row["symbol"],
@@ -563,6 +576,7 @@ def main() -> None:
             "low": low,
             "pdh": pdh,
             "pdl": pdl,
+            "stale_date": row_stale_date,
             "runway_note": runway_note,
             "core_ok": False,
             "reject_reason": "",
@@ -633,7 +647,8 @@ def main() -> None:
         total_fetched=max(equities_fetched, 0),
         unfetched_count=len(unfetched),
         pdh_date_str=pdh_date_str,
-        pdh_is_stale=pdh_is_stale,
+        stale_count=stale_count,
+        total_baseline=total_baseline,
         rvol_aligned=rvol_aligned_any,
         is_orb_window=is_orb_window,
     )
