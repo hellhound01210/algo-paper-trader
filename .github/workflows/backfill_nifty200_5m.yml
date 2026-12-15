@@ -1,48 +1,40 @@
-name: Backfill Nifty 200 5m Cache (5Y)
+name: Backfill NIFTY 200 5m (5-Year Release Bundle)
 
 on:
   workflow_dispatch:
     inputs:
-      limit:
-        description: "Number of symbols to process (3 = smoke test, 0 = all 200)"
-        required: true
-        default: "3"
-        type: string
-      max_minutes:
-        description: "Graceful stop timer in minutes (keep <= 33 for 40m timeout)"
-        required: true
-        default: "32"
-        type: string
       years:
-        description: "Years of 5-minute history"
-        required: true
+        description: "Years of 5-minute history to fetch"
+        required: false
         default: "5"
-        type: string
-      refresh:
-        description: "Top up already-cached symbols to latest completed day"
+      max_requests:
+        description: "SmartAPI request cap per run (hourly limit is 5,000)"
+        required: false
+        default: "4400"
+      max_minutes:
+        description: "Graceful runtime cap in minutes (saves progress cleanly)"
+        required: false
+        default: "52"
+      force_full:
+        description: "Ignore existing Release bundle and re-fetch from scratch"
+        type: boolean
         required: false
         default: false
-        type: boolean
-      audit_only:
-        description: "Skip SmartAPI calls and only rebuild audit CSVs"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: nifty200-5m-backfill
+  group: backfill-nifty200-5m
   cancel-in-progress: false
 
 jobs:
   backfill:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     env:
       RELEASE_TAG: nifty200-5m-cache
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BUNDLE_NAME: nifty200_5m_bundle.tar.gz
 
     steps:
       - name: Checkout repository
@@ -52,124 +44,82 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
-      - name: Install dependencies (+ pyarrow)
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyarrow
+          pip install pandas pyarrow pyotp requests smartapi-python logzero websocket-client
 
-      - name: Restore existing Parquet cache from GitHub Release
+      - name: Restore existing Release bundle (if present and not force_full)
+        if: ${{ !inputs.force_full }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          mkdir -p data/nifty200_5m cache reports
-
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            ASSETS=$(gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name')
-            if echo "$ASSETS" | grep -qx "nifty200_5m_bundle.tar.gz"; then
-              echo "Downloading existing cache bundle from release $RELEASE_TAG..."
-              gh release download "$RELEASE_TAG" -p "nifty200_5m_bundle.tar.gz" -D /tmp --clobber
-              tar -xzf /tmp/nifty200_5m_bundle.tar.gz
-            else
-              echo "Release $RELEASE_TAG exists without bundle yet; starting fresh."
-            fi
+          mkdir -p data/nifty200_5m
+          if gh release download "$RELEASE_TAG" --pattern "$BUNDLE_NAME" --dir /tmp --clobber 2>/dev/null; then
+            echo "Restored existing $BUNDLE_NAME from release $RELEASE_TAG."
+            tar -xzf "/tmp/$BUNDLE_NAME" -C data
+            rm -f "/tmp/$BUNDLE_NAME"
+            ls -lh data/nifty200_5m | head -n 15
           else
-            echo "No existing cache release ($RELEASE_TAG); starting fresh."
+            echo "No existing bundle found in release $RELEASE_TAG — starting fresh."
           fi
 
-          BEFORE_COUNT=$(find data/nifty200_5m -maxdepth 1 -name '*.parquet' | wc -l | tr -d ' ')
-          echo "$BEFORE_COUNT" > cache/.before_count
-          touch cache/.restore_ok
-          echo "Restored $BEFORE_COUNT cached symbol files."
-
-      - name: Run 5-minute backfill & corporate-action audit
+      - name: Fetch 5-year 5m NIFTY 200 + NIFTYBEES candles
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
-          ANGEL_PIN: ${{ secrets.ANGEL_PIN }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
-          INPUT_LIMIT: ${{ inputs.limit }}
-          INPUT_MAX_MINUTES: ${{ inputs.max_minutes }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
           INPUT_YEARS: ${{ inputs.years }}
-          INPUT_REFRESH: ${{ inputs.refresh }}
-          INPUT_AUDIT_ONLY: ${{ inputs.audit_only }}
+          INPUT_MAX_REQUESTS: ${{ inputs.max_requests }}
+          INPUT_MAX_MINUTES: ${{ inputs.max_minutes }}
+          INPUT_FORCE_FULL: ${{ inputs.force_full }}
         run: |
-          set -euo pipefail
-          ARGS=(
-            "--years" "$INPUT_YEARS"
-            "--limit" "$INPUT_LIMIT"
-            "--max-minutes" "$INPUT_MAX_MINUTES"
-            "--summary-md" "reports/summary.md"
-          )
-
-          # Use committed Nifty 200 CSV if present (avoids niftyindices.com cloud IP blocks)
-          if [ -f "ind_nifty200list.csv" ]; then
-            ARGS+=("--symbols-csv" "ind_nifty200list.csv")
-          elif [ -f "data/ind_nifty200list.csv" ]; then
-            ARGS+=("--symbols-csv" "data/ind_nifty200list.csv")
+          FORCE_FLAG=""
+          if [ "$INPUT_FORCE_FULL" = "true" ]; then
+            FORCE_FLAG="--force-full"
           fi
+          python scripts/fetch_nifty200_5m.py \
+            --years "$INPUT_YEARS" \
+            --out-dir "data/nifty200_5m" \
+            --max-requests "$INPUT_MAX_REQUESTS" \
+            --max-minutes "$INPUT_MAX_MINUTES" \
+            $FORCE_FLAG
 
-          if [ "$INPUT_REFRESH" = "true" ]; then
-            ARGS+=("--refresh")
-          fi
-          if [ "$INPUT_AUDIT_ONLY" = "true" ]; then
-            ARGS+=("--audit-only")
-          fi
-
-          python fetch_nifty200_5m.py "${ARGS[@]}"
-
-      - name: Pack & upload updated cache to GitHub Release
+      - name: Pack and upload permanent Release asset
         if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-
-          if [ ! -f cache/.restore_ok ]; then
-            echo "Restore step did not complete; skipping release upload to protect existing cache."
+          if [ ! -f data/nifty200_5m/.upload_ready ]; then
+            echo "No .upload_ready marker present (no new data or safety guard tripped); skipping Release upload."
             exit 0
           fi
 
-          BEFORE_COUNT=$(cat cache/.before_count)
-          AFTER_COUNT=$(find data/nifty200_5m -maxdepth 1 -name '*.parquet' | wc -l | tr -d ' ')
-          echo "Parquet count: before=$BEFORE_COUNT, after=$AFTER_COUNT"
-
-          if [ "$AFTER_COUNT" -eq 0 ] || [ "$AFTER_COUNT" -lt "$BEFORE_COUNT" ]; then
-            echo "Safety guard triggered (no new/valid files); skipping release overwrite."
+          PARQUET_COUNT=$(find data/nifty200_5m -maxdepth 1 -name '*.parquet' | wc -l)
+          echo "Found $PARQUET_COUNT parquet files to archive."
+          if [ "$PARQUET_COUNT" -eq 0 ]; then
+            echo "No parquet files generated; skipping release upload."
             exit 0
           fi
 
-          TAR_ITEMS=(data/nifty200_5m)
-          [ -f cache/progress_nifty200_5m.json ] && TAR_ITEMS+=(cache/progress_nifty200_5m.json)
-          [ -f cache/ind_nifty200list.csv ] && TAR_ITEMS+=(cache/ind_nifty200list.csv)
-          tar -czf /tmp/nifty200_5m_bundle.tar.gz "${TAR_ITEMS[@]}"
+          tar -czf "/tmp/$BUNDLE_NAME" -C data --exclude='.upload_ready' nifty200_5m
+          ls -lh "/tmp/$BUNDLE_NAME"
 
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" \
-              --title "Nifty 200 5m Cache (5Y)" \
-              --notes "Resumable 5-minute SmartAPI Parquet cache & corporate-action audit reports." \
-              --prerelease
+              --title "NIFTY 200 5m Historical Data Cache" \
+              --notes "Persistent 5-year 5-minute NSE Parquet bundle (NIFTY 200 + NIFTYBEES) with manifest.csv and corporate-action audit."
           fi
 
-          UPLOAD_FILES=(/tmp/nifty200_5m_bundle.tar.gz)
-          [ -f reports/download_manifest.csv ] && UPLOAD_FILES+=(reports/download_manifest.csv)
-          [ -f reports/corporate_action_audit.csv ] && UPLOAD_FILES+=(reports/corporate_action_audit.csv)
-
-          gh release upload "$RELEASE_TAG" "${UPLOAD_FILES[@]}" --clobber
-          echo "Uploaded cache bundle ($AFTER_COUNT symbols) and reports to release $RELEASE_TAG."
-
-      - name: Publish job summary
-        if: always()
-        run: |
-          if [ -f reports/summary.md ]; then
-            cat reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+          gh release upload "$RELEASE_TAG" "/tmp/$BUNDLE_NAME" --clobber
+          if [ -f data/nifty200_5m/manifest.csv ]; then
+            gh release upload "$RELEASE_TAG" data/nifty200_5m/manifest.csv --clobber
           fi
-
-      - name: Upload audit CSV artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nifty200-5m-audit-reports
-          path: |
-            reports/download_manifest.csv
-            reports/corporate_action_audit.csv
-          if-no-files-found: ignore
-          retention-days: 14
+          if [ -f data/nifty200_5m/audit_summary.txt ]; then
+            gh release upload "$RELEASE_TAG" data/nifty200_5m/audit_summary.txt --clobber
+          fi
+          echo "Uploaded $BUNDLE_NAME, manifest.csv, and audit_summary.txt to release $RELEASE_TAG."
