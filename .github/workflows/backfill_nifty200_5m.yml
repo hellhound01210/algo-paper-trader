@@ -68,8 +68,8 @@ jobs:
       - name: Fetch 5-year 5m NIFTY 200 + NIFTYBEES candles
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
-          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_PIN }}
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
