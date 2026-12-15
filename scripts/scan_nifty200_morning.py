@@ -29,8 +29,9 @@ CIRCUIT_BUFFER_PCT = 1.7       # Exclude stocks without 2R room from ORH/ORL bef
 REQUIRE_ATP_ALIGNMENT = True   # Longs >= ATP, Shorts <= ATP (fails closed if ATP missing)
 MAX_MOVE_ADR_RATIO = 1.00      # Skip ORB opens that already burned >1.0x ADR
 MAX_ORB_ADR_RATIO = 0.85       # Skip 15m ORB ranges wider than 0.85x ADR (09:30-09:32 IST only)
+MAX_SL_ADR_RATIO = 0.30        # Pre-entry structural stop-loss ceiling (0.30x ADR)
 CONFLUENCE_PCT = 0.40          # <=0.40% to PDH/PDL allowed as confluent ORB+PDH/PDL breakout
-MIN_LEVEL_ROOM_PCT = 1.70      # Clears 0.82% stop floor x 2R (1.64%) + small buffer
+MIN_LEVEL_ROOM_PCT = 1.70      # Clears 2R runway for typical <=0.30x ADR stops (~0.85% stop x 2R)
 MAX_PER_INDUSTRY = 1           # Diversify across sectors
 TOP_N = 5
 VWAP_WATCH_N = 2               # Compact watchlist for stretched leaders (VWAP pullback only)
@@ -93,8 +94,8 @@ def guard_early_trigger(skip_wait: bool) -> None:
     if early_cutoff <= now < wait_start:
         msg = (
             f"⚠️ <b>Scanner triggered too early</b> ({now.strftime('%H:%M IST')}).\n"
-            "Trigger between <b>09:05 and 09:29 IST</b> (e.g., ~09:20) so runner minutes aren't wasted, "
-            "or enable <code>skip_wait=true</code> for a test run."
+            "Trigger between <b>09:15 and 09:24 IST</b> (e.g., ~09:20) so runner startup finishes "
+            "before 09:30:08 without wasting minutes, or enable <code>skip_wait=true</code> for a test run."
         )
         send_telegram(msg)
         raise SystemExit(0)
@@ -303,6 +304,51 @@ def select_diversified(candidates: list[dict], top_n: int, max_per_industry: int
     return selected, sector_skipped
 
 
+def format_adr_budget_line(r: dict, indent: str = "   ") -> str:
+    """Build a direction-aware, circuit-checked, decimal-formatted ADR budget line (Telegram HTML-safe)."""
+    adr_pct = float(r.get("adr_pct") or 0.0)
+    ref_price = float(r.get("prev_close") or r.get("ltp") or 0.0)
+    if adr_pct <= 0.0 or ref_price <= 0.0:
+        return ""
+
+    adr_rs = ref_price * (adr_pct / 100.0)
+    max_sl_rs = adr_rs * MAX_SL_ADR_RATIO
+    is_long = float(r.get("chg_pct") or 0.0) > 0.0
+    has_hl = bool(r.get("has_hl", False))
+    day_low = float(r.get("low") or 0.0)
+    day_high = float(r.get("high") or 0.0)
+    uc = float(r.get("uc") or 0.0)
+    lc = float(r.get("lc") or 0.0)
+
+    if not has_hl:
+        level_part = "1x Level: N/A"
+    elif is_long and day_low > 0.0:
+        one_x = day_low + adr_rs
+        flags: list[str] = []
+        if day_high >= one_x:
+            flags.append("hit")
+        if uc > 0.0 and one_x > uc:
+            flags.append(f"UC ₹{uc:,.2f}")
+        suffix = f" ({', '.join(flags)})" if flags else ""
+        level_part = f"1x Ceiling: ₹{one_x:,.2f}{suffix}"
+    elif (not is_long) and day_high > 0.0:
+        one_x = max(0.0, day_high - adr_rs)
+        flags = []
+        if day_low <= one_x:
+            flags.append("hit")
+        if lc > 0.0 and one_x < lc:
+            flags.append(f"LC ₹{lc:,.2f}")
+        suffix = f" ({', '.join(flags)})" if flags else ""
+        level_part = f"1x Floor: ₹{one_x:,.2f}{suffix}"
+    else:
+        level_part = "1x Level: N/A"
+
+    return (
+        f"{indent}ADR: {adr_pct:.1f}% (₹{adr_rs:,.2f}) | "
+        f"Max SL ≤ ₹{max_sl_rs:,.2f} | {level_part}"
+    )
+
+
 def format_alert(
     scan_dt: datetime,
     benchmark: dict | None,
@@ -365,11 +411,16 @@ def format_alert(
             )
         else:
             b_atp_str = "ATP N/A"
+        b_hl_str = (
+            f"₹{benchmark['low']:,.2f}–₹{benchmark['high']:,.2f}"
+            if benchmark.get("has_hl", False)
+            else "N/A"
+        )
         lines.append(
             f"📊 {b_side} <b>{html.escape(benchmark['symbol'])}</b>: "
             f"₹{benchmark['ltp']:,.2f} ({benchmark['chg_pct']:+.2f}%) | "
             f"{b_atp_str} | "
-            f"{range_label}: ₹{benchmark['low']:,.2f}–₹{benchmark['high']:,.2f}"
+            f"{range_label}: {b_hl_str}"
         )
 
     if warnings:
@@ -387,12 +438,17 @@ def format_alert(
             )
             ind_tag = f" [{html.escape(r['industry'])}]" if r["industry"] != "Unknown" else ""
             row_pdh_lbl = f"PDL/PDH ({r['stale_date']})" if r.get("stale_date") else "PDL/PDH"
+            hl_str = f"₹{r['low']:,.2f}–₹{r['high']:,.2f}" if r.get("has_hl", False) else "N/A"
+            rng_ratio_str = f"{range_short} {r['range_adr']:.2f}x" if r.get("has_hl", False) else f"{range_short} N/A"
+            adr_line = format_adr_budget_line(r, indent="   ")
+            adr_block = f"\n{adr_line}" if adr_line else ""
             lines.append(
                 f"{idx}. {side} <b>{html.escape(r['symbol'])}</b>{ind_tag} | "
                 f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%)\n"
-                f"   RVOL: <b>{r['tod_rvol']:.2f}x</b> | ADR: {r['adr_pct']:.1f}% "
-                f"(Move {r['move_adr']:.2f}x | {range_short} {r['range_adr']:.2f}x) | TO: ₹{r['turnover_cr']:.1f}Cr\n"
-                f"   {atp_str} | {range_label}: ₹{r['low']:,.2f}–₹{r['high']:,.2f}\n"
+                f"   RVOL: <b>{r['tod_rvol']:.2f}x</b> | "
+                f"Move {r['move_adr']:.2f}x / {rng_ratio_str} ADR | TO: ₹{r['turnover_cr']:.1f}Cr"
+                f"{adr_block}\n"
+                f"   {atp_str} | {range_label}: {hl_str}\n"
                 f"   {row_pdh_lbl}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f} ({html.escape(r['runway_note'])})"
             )
     else:
@@ -412,12 +468,20 @@ def format_alert(
         for r in vwap_watch:
             side = "🟢" if r["chg_pct"] > 0 else "🔴"
             ind_tag = f" [{html.escape(r['industry'])}]" if r["industry"] != "Unknown" else ""
+            row_pdh_lbl = f"PDL/PDH ({r['stale_date']})" if r.get("stale_date") else "PDL/PDH"
+            hl_str = f"₹{r['low']:,.2f}–₹{r['high']:,.2f}" if r.get("has_hl", False) else "N/A"
+            rng_ratio_str = f"{range_short} {r['range_adr']:.2f}x" if r.get("has_hl", False) else f"{range_short} N/A"
+            adr_line = format_adr_budget_line(r, indent="  ")
+            adr_block = f"\n{adr_line}" if adr_line else ""
             lines.append(
                 f"• {side} <b>{html.escape(r['symbol'])}</b>{ind_tag} | "
-                f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%) | "
-                f"RVOL: <b>{r['tod_rvol']:.2f}x</b> | "
-                f"Move {r['move_adr']:.2f}x / {range_short} {r['range_adr']:.2f}x ADR | "
+                f"₹{r['ltp']:,.2f} ({r['chg_pct']:+.2f}%)\n"
+                f"  RVOL: <b>{r['tod_rvol']:.2f}x</b> | "
+                f"Move {r['move_adr']:.2f}x / {rng_ratio_str} ADR | "
                 f"ATP: ₹{r['atp']:,.2f}"
+                f"{adr_block}\n"
+                f"  {range_label}: {hl_str} | "
+                f"{row_pdh_lbl}: ₹{r['pdl']:,.2f} / ₹{r['pdh']:,.2f} ({html.escape(r['runway_note'])})"
             )
 
     nonzero_drops = [f"{k}({v})" for k, v in drop_counts.items() if v > 0]
@@ -460,7 +524,7 @@ def main() -> None:
     now_ist = datetime.now(IST)
     pdh_date_str, stale_count, total_baseline, expected_ts = audit_baseline_dates(stock_df, now_ist.date())
 
-    # Fail-fast SmartAPI login at ~09:05-09:29
+    # Fail-fast SmartAPI login at ~09:15-09:24 IST (accepted from 09:05 onward)
     smart_api = login_smartapi()
     print(f"Pre-flight OK ({len(stock_df)} equities + {len(bench_df)} benchmark loaded, SmartAPI authenticated).")
 
@@ -485,14 +549,18 @@ def main() -> None:
             b_prev = float(b_q.get("close") or b_row["prev_close"] or 0)
             if b_ltp > 0 and b_prev > 0:
                 b_atp = float(b_q.get("avgPrice") or 0)
+                b_raw_high = float(b_q.get("high") or 0.0)
+                b_raw_low = float(b_q.get("low") or 0.0)
+                b_has_hl = b_raw_high > 0.0 and b_raw_low > 0.0
                 benchmark_info = {
                     "symbol": b_row["symbol"],
                     "ltp": b_ltp,
                     "chg_pct": (b_ltp - b_prev) / b_prev * 100.0,
                     "atp": b_atp,
                     "has_atp": b_atp > 0,
-                    "high": float(b_q.get("high") or b_ltp),
-                    "low": float(b_q.get("low") or b_ltp),
+                    "has_hl": b_has_hl,
+                    "high": max(b_raw_high, b_ltp) if b_has_hl else b_ltp,
+                    "low": min(b_raw_low, b_ltp) if b_has_hl else b_ltp,
                 }
 
     is_weekend = scan_dt.weekday() >= 5
@@ -512,8 +580,8 @@ def main() -> None:
             continue
 
         ltp = float(q.get("ltp") or 0)
-        high = float(q.get("high") or ltp)
-        low = float(q.get("low") or ltp)
+        raw_high = float(q.get("high") or 0.0)
+        raw_low = float(q.get("low") or 0.0)
         prev_close = float(q.get("close") or row["prev_close"] or 0)
         atp = float(q.get("avgPrice") or 0)
         vol = float(q.get("tradeVolume") or 0)
@@ -530,6 +598,10 @@ def main() -> None:
         if ltp < MIN_PRICE or prev_close <= 0 or baseline_vol <= 0 or vol <= 0 or adr_pct <= 0:
             continue
 
+        has_hl = raw_high > 0.0 and raw_low > 0.0
+        high = max(raw_high, ltp) if has_hl else ltp
+        low = min(raw_low, ltp) if has_hl else ltp
+
         has_atp = atp > 0
         eff_atp = atp if has_atp else ltp
         chg_pct = (ltp - prev_close) / prev_close * 100.0
@@ -538,16 +610,14 @@ def main() -> None:
 
         is_long = chg_pct > 0
         if is_long:
-            ref_hi = max(high, ltp)
-            if uc > 0 and ((uc - ref_hi) / ref_hi * 100.0) <= CIRCUIT_BUFFER_PCT:
+            if uc > 0 and ((uc - high) / high * 100.0) <= CIRCUIT_BUFFER_PCT:
                 continue
         else:
-            ref_lo = min(low, ltp) if low > 0 else ltp
-            if lc > 0 and ((ref_lo - lc) / ref_lo * 100.0) <= CIRCUIT_BUFFER_PCT:
+            if lc > 0 and ((low - lc) / low * 100.0) <= CIRCUIT_BUFFER_PCT:
                 continue
 
         move_adr = abs(chg_pct) / adr_pct
-        range_pct = (high - low) / prev_close * 100.0 if high >= low else 0.0
+        range_pct = (high - low) / prev_close * 100.0 if has_hl and high >= low else 0.0
         range_adr = range_pct / adr_pct
         atp_ok = has_atp and ((ltp >= atp) if is_long else (ltp <= atp))
         runway_ok, runway_note = check_level_runway(is_long, high, low, pdh, pdl, is_orb_window)
@@ -564,6 +634,7 @@ def main() -> None:
             "symbol": row["symbol"],
             "industry": row.get("industry", "Unknown"),
             "ltp": ltp,
+            "prev_close": prev_close,
             "chg_pct": chg_pct,
             "tod_rvol": tod_rvol,
             "adr_pct": adr_pct,
@@ -572,8 +643,11 @@ def main() -> None:
             "turnover_cr": turnover / 1e7,
             "atp": atp,
             "has_atp": has_atp,
+            "has_hl": has_hl,
             "high": high,
             "low": low,
+            "uc": uc,
+            "lc": lc,
             "pdh": pdh,
             "pdl": pdl,
             "stale_date": row_stale_date,
@@ -598,8 +672,9 @@ def main() -> None:
                 fail_pairs.append(("PDH/PDL-Wall", runway_note))
             if move_adr > MAX_MOVE_ADR_RATIO:
                 fail_pairs.append(("ADR-Move", f"Move {move_adr:.2f}x ADR"))
-            if enforce_orb_width and range_adr > MAX_ORB_ADR_RATIO:
-                fail_pairs.append(("ORB-Width", f"ORB {range_adr:.2f}x ADR"))
+            if enforce_orb_width and (not has_hl or range_adr > MAX_ORB_ADR_RATIO):
+                orb_msg = "H/L missing" if not has_hl else f"ORB {range_adr:.2f}x ADR"
+                fail_pairs.append(("ORB-Width", orb_msg))
 
             if not fail_pairs:
                 passed.append(entry)
@@ -610,7 +685,7 @@ def main() -> None:
                 runners_up.append(entry)
 
                 # Surface clean, aligned, unobstructed stretched leaders for VWAP pullback watch
-                only_stretched = all(k in ("ADR-Move", "ORB-Width") for k, _ in fail_pairs)
+                only_stretched = has_hl and all(k in ("ADR-Move", "ORB-Width") for k, _ in fail_pairs)
                 if only_stretched and has_atp:
                     vwap_watch_pool.append(entry)
         elif turnover >= MIN_TURNOVER_INR and 0.75 <= abs(chg_pct) <= MAX_ABS_CHG_PCT:
