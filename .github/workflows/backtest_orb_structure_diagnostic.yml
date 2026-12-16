@@ -1,0 +1,87 @@
+name: Backtest ORB Structure Diagnostic (5Y)
+
+on:
+  workflow_dispatch:
+    inputs:
+      risk_inr:
+        description: "Fixed 1R risk per trade in INR"
+        required: true
+        default: "1000"
+      capital_inr:
+        description: "Reference account capital in INR (5x MIS cap)"
+        required: true
+        default: "100000"
+      slippage_bps:
+        description: "Baseline slippage per side in bps"
+        required: true
+        default: "5"
+      release_tag:
+        description: "Optional Release tag holding nifty200_5m_bundle.tar.gz (blank = auto-detect)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --quiet numpy pandas pyarrow requests
+
+      - name: Download & extract 5Y NIFTY 200 5m bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/bundle_extract
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --limit 20 --json tagName -q '.[].tagName' | while read -r t; do
+              if gh release view "$t" --json assets -q '.assets[].name' | grep -qx 'nifty200_5m_bundle.tar.gz'; then
+                echo "$t"
+                break
+              fi
+            done)
+          fi
+          if [ -z "$TAG" ]; then
+            echo "Could not locate nifty200_5m_bundle.tar.gz in repository Releases." >&2
+            exit 1
+          fi
+          echo "Downloading bundle from release: $TAG"
+          gh release download "$TAG" -p "nifty200_5m_bundle.tar.gz" -D /tmp
+          tar -xzf /tmp/nifty200_5m_bundle.tar.gz -C /tmp/bundle_extract
+          FIRST_PQ=$(find /tmp/bundle_extract -name '*.parquet' | head -n 1)
+          if [ -z "$FIRST_PQ" ]; then
+            echo "No .parquet files found after extracting bundle." >&2
+            exit 1
+          fi
+          echo "DATA_DIR=$(dirname "$FIRST_PQ")" >> "$GITHUB_ENV"
+
+      - name: Run Controlled ORB Structure Diagnostic
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python scripts/backtest_orb_structure_diagnostic.py \
+            --data-dir "$DATA_DIR" \
+            --out-dir "results/orb_structure_diagnostic" \
+            --risk-inr "${{ inputs.risk_inr }}" \
+            --capital-inr "${{ inputs.capital_inr }}" \
+            --slippage-bps "${{ inputs.slippage_bps }}"
+
+      - name: Upload diagnostic artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orb-structure-diagnostic-results
+          path: results/orb_structure_diagnostic/
+          retention-days: 14
