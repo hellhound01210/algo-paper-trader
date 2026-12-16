@@ -1157,6 +1157,23 @@ def build_breakdown_table(df: pd.DataFrame, group_col: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def fmt_audit_rows(sub: pd.DataFrame) -> list[str]:
+    if sub.empty:
+        return ["_None._"]
+    out = [
+        "| Date | Symbol | Setup | Side | Time | Entry | SL | TP | Exit | Reason | Net R |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |",
+    ]
+    for _, tr in sub.iterrows():
+        out.append(
+            f"| {tr['date']} | **{tr['symbol']}** | {tr['setup']} | {tr['side']} | "
+            f"{int(tr['entry_hhmm']):04d}→{int(tr['exit_hhmm']):04d} | {tr['entry_price']:.2f} | "
+            f"{tr['sl_price']:.2f} | {tr['tp_price']:.2f} | {tr['exit_price']:.2f} | "
+            f"{tr['exit_reason']} | {tr['net_r']:+.2f}R |"
+        )
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 1 + Stage 2 NIFTY 200 ORB/VWAP Portfolio Backtester")
     parser.add_argument("--data-dir", type=str, default="data/nifty200_5m", help="Directory with 5m Parquets")
@@ -1309,6 +1326,23 @@ def main() -> None:
             "\n".join(parity_lines) if parity_lines else "_No candidates on latest date._",
         ]
     )
+
+    if not primary_trades.empty:
+        recent_desc = primary_trades.sort_values(["date", "entry_hhmm"], ascending=[False, False])
+        latest_trades = recent_desc[recent_desc["date"] == latest_d] if latest_d is not None else pd.DataFrame()
+        recent_wins = recent_desc[recent_desc["net_r"] > 0].head(5)
+        recent_losses = recent_desc[recent_desc["net_r"] < 0].head(5)
+        md_parts.extend(
+            [
+                f"\n## 5. TradingView Chart Audit Pack (`{latest_d}` + Last 5 Wins & 5 Losses)",
+                f"### Latest Session Trades (`{latest_d}`)",
+                *fmt_audit_rows(latest_trades),
+                "\n### 5 Most Recent Winners",
+                *fmt_audit_rows(recent_wins),
+                "\n### 5 Most Recent Losers",
+                *fmt_audit_rows(recent_losses),
+            ]
+        )
 
     report_md = "\n".join(md_parts) + "\n"
     (out_dir / "report.md").write_text(report_md, encoding="utf-8")
