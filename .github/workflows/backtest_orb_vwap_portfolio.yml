@@ -1,0 +1,75 @@
+name: Backtest Stage 1+2 NIFTY 200 ORB/VWAP Portfolio (5Y)
+
+on:
+  workflow_dispatch:
+    inputs:
+      risk_inr:
+        description: "Fixed 1R risk per trade in INR"
+        required: false
+        default: "1000"
+      capital_inr:
+        description: "Reference account capital in INR (5x MIS cap)"
+        required: false
+        default: "100000"
+      slippage_bps:
+        description: "Baseline slippage per side in bps (5 = 0.10% round-trip)"
+        required: false
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RELEASE_TAG: nifty200-5m-cache
+      BUNDLE_NAME: nifty200_5m_bundle.tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas pyarrow requests
+
+      - name: Download 5-year 5m Parquet bundle from Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p data
+          gh release download "$RELEASE_TAG" --pattern "$BUNDLE_NAME" --dir /tmp --clobber
+          tar -xzf "/tmp/$BUNDLE_NAME" -C data
+          rm -f "/tmp/$BUNDLE_NAME"
+          ls -lh data/nifty200_5m | head -n 15
+
+      - name: Run Stage 1 + Stage 2 Portfolio Backtest & Ablations
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+          INPUT_RISK_INR: ${{ inputs.risk_inr }}
+          INPUT_CAPITAL_INR: ${{ inputs.capital_inr }}
+          INPUT_SLIPPAGE_BPS: ${{ inputs.slippage_bps }}
+        run: |
+          python scripts/backtest_orb_vwap_portfolio.py \
+            --data-dir "data/nifty200_5m" \
+            --out-dir "results/orb_vwap_backtest" \
+            --risk-inr "$INPUT_RISK_INR" \
+            --capital-inr "$INPUT_CAPITAL_INR" \
+            --slippage-bps "$INPUT_SLIPPAGE_BPS"
+
+      - name: Upload Backtest Reports & Trade Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orb-vwap-5y-backtest-results
+          path: results/orb_vwap_backtest
+          retention-days: 30
