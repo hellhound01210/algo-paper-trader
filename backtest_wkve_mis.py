@@ -1,4 +1,3 @@
-```python
 #!/usr/bin/env python3
 """
 WK-VE MIS: Williams-Kaufman Volatility Expansion Intraday Backtest (NSE Cash MIS)
@@ -855,4 +854,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-```
