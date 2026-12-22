@@ -1,0 +1,64 @@
+name: Monthly CNC Rebalance Scanner (B_VOLADJ_MOM10_LIQ)
+
+on:
+  schedule:
+    # Runs at 4:15 PM IST (10:45 UTC) on days 28-31 (Mon-Fri); script checks exact last weekday of month
+    - cron: '45 10 28-31 * 1-5'
+  workflow_dispatch:
+    inputs:
+      capital:
+        description: 'Portfolio capital in INR'
+        required: true
+        default: '500000'
+      current_holdings:
+        description: 'Current holdings (comma-separated, e.g. CANBK,EICHERMOT,HINDALCO; blank = fresh or cnc_holdings.json)'
+        required: false
+        default: ''
+      send_telegram:
+        description: 'Send Telegram alert'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  rebalance_scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance
+
+      - name: Run Monthly CNC Rebalance Scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            EXTRA_FLAGS="--only-if-month-end"
+          fi
+          if [ "${{ inputs.send_telegram }}" = "false" ]; then
+            EXTRA_FLAGS="$EXTRA_FLAGS --no-telegram"
+          fi
+          python3 cnc_monthly_scanner.py \
+            --capital "${{ inputs.capital || '500000' }}" \
+            --holdings "${{ inputs.current_holdings || '' }}" \
+            $EXTRA_FLAGS | tee cnc_rebalance_plan.txt
+
+      - name: Upload Rebalance Plan Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnc-monthly-rebalance-plan
+          path: cnc_rebalance_plan.txt
+          if-no-files-found: ignore
