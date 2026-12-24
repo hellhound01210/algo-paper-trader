@@ -1,521 +1,399 @@
-#!/usr/bin/env python3
-"""
-V1A_VOL_TARGET — Automated Paper-Trading Engine (NIFTY 500 CNC)
-===============================================================
-Rules:
-  - Universe      : NIFTY 500 (ind_nifty500list.csv) + NIFTYBEES + LIQUIDBEES
-  - Regime Gate   : NIFTYBEES > SMA200 -> Equities, else 100% LIQUIDBEES
-  - Score         : (0.5 * 6m_ret + 0.5 * 12m_ret) / 6m_ann_vol (skip last 5 trading days)
-  - Eligibility   : Close > SMA200, blended_ret > 0, ann_vol > 5%, 20D median value >= Rs 5 Cr
-  - Selection     : Top 10 equities with Top-20 hold buffer
-  - Sizing        : Inverse-volatility weighted (10% vol floor)
-  - Vol Target    : Continuous 18% annualized portfolio vol target (25% equity floor, 100% cap);
-                    remaining weight parked in LIQUIDBEES (accruing 6.5%/yr daily yield)
-  - Friction      : FY26-27 NSE CNC delivery costs + 10 bps slippage per side
-
-Modes:
-  - daily     : Marks open paper portfolio to market; auto-rebalances on month-end (or Day 1 init).
-  - rebalance : Forces a rebalance immediately at latest closing prices.
-"""
-
-from __future__ import annotations
-
-import argparse
-import calendar
-import datetime as dt
-import html
+import csv
 import json
-import math
 import os
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import urllib.parse
+import urllib.request
+import warnings
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
-import requests
 import yfinance as yf
 
+warnings.filterwarnings("ignore")
 
-BENCHMARK = "NIFTYBEES"
-LIQUID_ETF = "LIQUIDBEES"
+CSV_PATH = "ind_nifty500list.csv"
+STATE_PATH = "paper_v1a_state.json"
+EQUITY_CSV = "paper_v1a_equity.csv"
+TRADES_CSV = "paper_v1a_trades.csv"
 
+INITIAL_CAPITAL = 500_000.0
+LIQ_ANNUAL = 0.065
+LIQ_DAILY = (1.0 + LIQ_ANNUAL) ** (1.0 / 252.0) - 1.0
+FEE_RATE = 0.0020  # 20 bps one-way CNC friction
 TOP_N = 10
-HOLD_BUFFER_RANK = 20
+HOLD_N = 20
+TARGET_VOL = 0.18
+MIN_EXP = 0.25
+MAX_EXP = 1.00
 VOL_FLOOR = 0.10
-TARGET_PORT_VOL = 0.18
-MIN_EQ_EXPOSURE = 0.25
-MAX_EQ_EXPOSURE = 1.00
-MIN_MED_VAL_INR = 5e7  # Rs 5 Cr 20-day median daily traded value
-CASH_BUFFER = 0.995
-LIQUIDBEES_ANN_YIELD = 0.065
-
-# FY26-27 NSE Cash Delivery (CNC) friction
-STT_RATE = 0.0010          # 0.10% per side
-STAMP_BUY_RATE = 0.00015   # 0.015% buy only
-EXCH_SEBI_RATE = 0.0000307 # NSE txn + SEBI fee
-GST_RATE = 0.18            # 18% on exchange/SEBI fees
-DP_CHARGE_SELL = 15.93     # CDSL/Angel One DP per sell order
-SLIPPAGE_SIDE = 0.0010     # 10 bps per side
+CONFIRM_DAYS = 3
 
 
-def is_last_weekday_of_month(day: Optional[dt.date] = None) -> bool:
-    if day is None:
-        ist_now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
-        day = ist_now.date()
-    last_dom = calendar.monthrange(day.year, day.month)[1]
-    last_wd = dt.date(day.year, day.month, last_dom)
-    while last_wd.weekday() >= 5:
-        last_wd -= dt.timedelta(days=1)
-    return day == last_wd
+def load_nifty500_symbols(csv_path: str) -> list[str]:
+    df = pd.read_csv(csv_path)
+    sym_col = next(c for c in df.columns if c.strip().lower() == "symbol")
+    syms = (
+        df[sym_col]
+        .dropna()
+        .astype(str)
+        .str.strip()
+        .loc[lambda s: s != ""]
+        .unique()
+        .tolist()
+    )
+    return [f"{s}.NS" if not s.endswith(".NS") else s for s in syms]
 
 
-def repair_close_series(c_ser: pd.Series) -> pd.Series:
-    c = c_ser.astype("float64").copy()
-    roll_med = c.rolling(11, center=True, min_periods=3).median()
-    ratio = c / roll_med
-    glitch_mask = (ratio > 2.2) | (ratio < 0.45)
-    if glitch_mask.any():
-        for idx in np.where(glitch_mask.values)[0]:
-            med_val = float(roll_med.iloc[idx])
-            if np.isfinite(med_val) and med_val > 0:
-                c.iloc[idx] = med_val
-
-    vals = c.values
-    for i in range(1, len(vals)):
-        prev_c, cur_c = vals[i - 1], vals[i]
-        if not (np.isfinite(prev_c) and np.isfinite(cur_c) and prev_c > 0 and cur_c > 0):
-            continue
-        r = (cur_c / prev_c) - 1.0
-        if r > 1.50 or r < -0.55:
-            fwd = vals[i : min(len(vals), i + 4)]
-            if np.nanmedian(fwd) > 0 and abs((np.nanmedian(fwd) / cur_c) - 1.0) < 0.25:
-                vals[:i] *= cur_c / prev_c
-    return pd.Series(vals, index=c.index)
-
-
-def load_symbols(symbols_csv: str) -> List[str]:
-    if not os.path.isfile(symbols_csv):
-        raise FileNotFoundError(f"{symbols_csv} not found in repo root.")
-    sdf = pd.read_csv(symbols_csv)
-    sym_col = next((c for c in sdf.columns if "symbol" in c.lower()), sdf.columns[0])
-    return sorted({str(s).strip().upper() for s in sdf[sym_col].dropna().unique() if str(s).strip()})
-
-
-def fetch_market_data(
-    symbols: List[str],
-    chunk_size: int = 100,
-    lookback_days: int = 430,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    all_syms = sorted(set(symbols) | {BENCHMARK})
-    start_dt = (dt.date.today() - dt.timedelta(days=lookback_days)).strftime("%Y-%m-%d")
-
-    closes: Dict[str, pd.Series] = {}
-    traded_vals: Dict[str, pd.Series] = {}
-
+def download_recent_prices(symbols: list[str], lookback_days: int = 430) -> tuple[pd.DataFrame, pd.Series]:
+    start = (datetime.utcnow() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    all_syms = sorted(set(symbols + ["NIFTYBEES.NS"]))
+    chunks = []
+    chunk_size = 100
     for i in range(0, len(all_syms), chunk_size):
         batch = all_syms[i : i + chunk_size]
-        tickers = [f"{s}.NS" for s in batch]
         raw = yf.download(
-            tickers,
-            start=start_dt,
+            batch,
+            start=start,
             auto_adjust=True,
-            group_by="ticker",
-            threads=True,
             progress=False,
+            threads=True,
         )
-        if raw is None or raw.empty:
+        if raw.empty:
             continue
-        for sym, tkr in zip(batch, tickers):
-            try:
-                if isinstance(raw.columns, pd.MultiIndex) and tkr in raw.columns.get_level_values(0):
-                    sub = raw[tkr]
-                elif len(batch) == 1:
-                    sub = raw
-                else:
-                    continue
-                if "Close" not in sub or "Volume" not in sub:
-                    continue
-                c = pd.to_numeric(sub["Close"], errors="coerce").dropna()
-                if len(c) < 260:
-                    continue
-                c_clean = repair_close_series(c)
-                ret = c_clean.pct_change()
-                if (ret > 1.50).any() or (ret < -0.60).any():
-                    continue
-                v = pd.to_numeric(sub["Volume"], errors="coerce").reindex(c_clean.index).fillna(0.0)
-                closes[sym] = c_clean
-                traded_vals[sym] = c_clean * v
-            except Exception:
-                continue
+        if isinstance(raw.columns, pd.MultiIndex):
+            close = raw["Close"] if "Close" in raw.columns.get_level_values(0) else raw.xs("Close", axis=1, level=-1)
+        else:
+            close = raw[["Close"]].rename(columns={"Close": batch[0]}) if "Close" in raw.columns else raw
+        chunks.append(close)
 
-    close_df = pd.DataFrame(closes).sort_index().ffill()
-    close_df.index = pd.to_datetime(close_df.index).tz_localize(None)
-    val_df = pd.DataFrame(traded_vals).reindex(close_df.index).fillna(0.0)
+    prices = pd.concat(chunks, axis=1)
+    prices = prices.loc[:, ~prices.columns.duplicated()].sort_index().ffill(limit=5)
+    if "NIFTYBEES.NS" not in prices.columns:
+        raise RuntimeError("NIFTYBEES.NS failed to download.")
 
-    if BENCHMARK not in close_df.columns:
-        raise RuntimeError(f"Benchmark {BENCHMARK} missing from Yahoo Finance download.")
-    return close_df, val_df
+    nifty = prices["NIFTYBEES.NS"].dropna()
+    eq = prices.drop(columns=["NIFTYBEES.NS"]).reindex(nifty.index)
+    valid_cols = eq.columns[eq.notna().sum() >= 255]
+    return eq[valid_cols], nifty
 
 
-def compute_target_portfolio(
-    close_df: pd.DataFrame,
-    val_df: pd.DataFrame,
-    current_eq_holdings: List[str],
-) -> dict:
-    last_idx = len(close_df) - 1
-    as_of = str(close_df.index[last_idx].date())
-    tradable = [c for c in close_df.columns if c != BENCHMARK]
-
-    bench_c = float(close_df[BENCHMARK].iloc[last_idx])
-    bench_sma200 = float(close_df[BENCHMARK].iloc[last_idx - 199 : last_idx + 1].mean())
-    risk_on = bench_c > bench_sma200
-
-    # Skip-5-day 6m/12m blended momentum / 6m annualized vol
-    end_i = last_idx - 5
-    c_now = close_df.iloc[last_idx][tradable]
-    c_end = close_df.iloc[end_i][tradable]
-    c_6m = close_df.iloc[end_i - 126][tradable]
-    c_12m = close_df.iloc[end_i - 252][tradable]
-    sma200 = close_df.iloc[last_idx - 199 : last_idx + 1][tradable].mean()
-    med_val20 = val_df.iloc[last_idx - 19 : last_idx + 1][tradable].median()
-
-    ret_6m = (c_end / c_6m) - 1.0
-    ret_12m = (c_end / c_12m) - 1.0
-    blend_ret = 0.5 * ret_6m + 0.5 * ret_12m
-
-    rets_126 = close_df.iloc[last_idx - 126 : last_idx + 1][tradable].pct_change().dropna(how="all")
-    ann_vol = rets_126.std() * math.sqrt(252.0)
-
-    valid = (
-        (c_now > sma200)
-        & (blend_ret > 0.0)
-        & (ann_vol > 0.05)
-        & (med_val20 >= MIN_MED_VAL_INR)
-        & c_now.notna()
-        & c_12m.notna()
-    )
-    scores = (blend_ret[valid] / ann_vol[valid]).dropna().sort_values(ascending=False)
-    ranked = list(scores.index)
-    rank_map = {s: r + 1 for r, s in enumerate(ranked)}
-
-    if not risk_on or not ranked:
+def load_state() -> dict:
+    if not os.path.exists(STATE_PATH):
         return {
-            "as_of": as_of,
-            "risk_on": False,
-            "bench_close": round(bench_c, 2),
-            "bench_sma200": round(bench_sma200, 2),
-            "port_vol_ann": 0.0,
-            "eq_exposure": 0.0,
-            "liquid_weight": 1.0,
-            "weights": {},
-            "ranks": {},
-            "eligible": len(ranked),
+            "initial_capital": INITIAL_CAPITAL,
+            "liquidbees": INITIAL_CAPITAL,
+            "positions": {},
+            "peak_nav": INITIAL_CAPITAL,
+            "last_date": None,
+            "last_rebalance_month": None,
+            "regime_risk_on": None,
         }
 
-    # Top 10 with Top-20 hold buffer
-    kept = [s for s in current_eq_holdings if s in ranked[:HOLD_BUFFER_RANK]]
-    selected = list(kept[:TOP_N])
-    for s in ranked:
+    with open(STATE_PATH, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    # Normalize keys cleanly if migrating from earlier state schema
+    positions = raw.get("positions", raw.get("holdings", {}))
+    norm_pos = {}
+    for sym, info in positions.items():
+        clean_sym = sym if sym.endswith(".NS") else f"{sym}.NS"
+        qty = int(info.get("qty", info.get("shares", 0)))
+        avg_p = float(info.get("avg_price", info.get("entry_price", 0.0)))
+        if qty > 0:
+            norm_pos[clean_sym] = {"qty": qty, "avg_price": avg_p}
+
+    return {
+        "initial_capital": float(raw.get("initial_capital", INITIAL_CAPITAL)),
+        "liquidbees": float(raw.get("liquidbees", raw.get("cash", raw.get("liquid_cash", INITIAL_CAPITAL)))),
+        "positions": norm_pos,
+        "peak_nav": float(raw.get("peak_nav", INITIAL_CAPITAL)),
+        "last_date": raw.get("last_date"),
+        "last_rebalance_month": raw.get("last_rebalance_month"),
+        "regime_risk_on": raw.get("regime_risk_on"),
+    }
+
+
+def save_state(state: dict) -> None:
+    with open(STATE_PATH, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+
+
+def append_csv(path: str, fieldnames: list[str], rows: list[dict]) -> None:
+    if not rows:
+        return
+    exists = os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not exists:
+            writer.writeheader()
+        writer.writerows(rows)
+
+
+def send_telegram(text: str) -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_ID", "").strip()
+    if not token or not chat_id:
+        return
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    max_len = 3800
+    parts = [text[i : i + max_len] for i in range(0, len(text), max_len)]
+    for part in parts:
+        payload = urllib.parse.urlencode(
+            {"chat_id": chat_id, "text": f"<pre>{part}</pre>", "parse_mode": "HTML"}
+        ).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=payload, method="POST")
+            with urllib.request.urlopen(req, timeout=15):
+                pass
+        except Exception as exc:
+            print(f"Telegram alert skipped/failed: {exc}")
+
+
+def compute_target_basket(eq: pd.DataFrame, cur_positions: dict) -> tuple[dict[str, float], float, float]:
+    daily_ret = eq.pct_change()
+    vol6 = daily_ret.rolling(126, min_periods=90).std().iloc[-1] * np.sqrt(252.0)
+    ret6 = eq.iloc[-6] / eq.iloc[-127] - 1.0
+    ret12 = eq.iloc[-6] / eq.iloc[-253] - 1.0
+    score = (0.5 * ret6 + 0.5 * ret12) / vol6.clip(lower=VOL_FLOOR)
+    latest_p = eq.iloc[-1]
+
+    valid = score.notna() & (score > 0) & vol6.notna() & latest_p.notna()
+    ranked = score[valid].sort_values(ascending=False)
+
+    top20 = set(ranked.index[:HOLD_N])
+    selected = [s for s in cur_positions.keys() if s in top20]
+    for s in ranked.index:
         if len(selected) >= TOP_N:
             break
         if s not in selected:
             selected.append(s)
 
-    # Inverse-vol raw equity weights
-    inv_v = 1.0 / ann_vol.loc[selected].clip(lower=VOL_FLOOR)
+    if not selected:
+        return {}, 0.0, 0.0
+
+    inv_v = np.array([1.0 / max(float(vol6[s]), VOL_FLOOR) for s in selected])
     raw_w = inv_v / inv_v.sum()
 
-    # Continuous 18% portfolio vol target (trailing 63-day covariance of selected basket)
-    rets_63 = close_df.iloc[last_idx - 63 : last_idx + 1][selected].pct_change().dropna()
-    if len(rets_63) >= 20:
-        cov_ann = rets_63.cov().values * 252.0
-        w_vec = raw_w.values
-        port_var = float(w_vec @ cov_ann @ w_vec)
-        port_vol = math.sqrt(max(port_var, 1e-8))
-    else:
-        port_vol = TARGET_PORT_VOL
-
-    eq_exposure = float(np.clip(TARGET_PORT_VOL / port_vol, MIN_EQ_EXPOSURE, MAX_EQ_EXPOSURE))
-    scaled_weights = {s: float(raw_w.loc[s]) * eq_exposure for s in selected}
-    liquid_weight = max(0.0, 1.0 - sum(scaled_weights.values()))
-
-    return {
-        "as_of": as_of,
-        "risk_on": True,
-        "bench_close": round(bench_c, 2),
-        "bench_sma200": round(bench_sma200, 2),
-        "port_vol_ann": round(port_vol * 100.0, 2),
-        "eq_exposure": round(eq_exposure, 4),
-        "liquid_weight": round(liquid_weight, 4),
-        "weights": scaled_weights,
-        "ranks": {s: rank_map[s] for s in selected},
-        "eligible": len(ranked),
-    }
+    win = daily_ret[selected].iloc[-63:].fillna(0.0).to_numpy()
+    b_ret = win @ raw_w
+    b_vol = float(np.std(b_ret, ddof=1) * np.sqrt(252.0)) if len(b_ret) > 10 else TARGET_VOL
+    exposure = float(np.clip(TARGET_VOL / max(b_vol, 0.05), MIN_EXP, MAX_EXP))
+    target_weights = {s: float(w * exposure) for s, w in zip(selected, raw_w)}
+    return target_weights, b_vol, exposure
 
 
-def calc_buy_cost(notional: float) -> float:
-    exch = notional * EXCH_SEBI_RATE
-    return notional * (STT_RATE + STAMP_BUY_RATE + SLIPPAGE_SIDE) + exch * (1.0 + GST_RATE)
+def main():
+    symbols = load_nifty500_symbols(CSV_PATH)
+    eq, nifty = download_recent_prices(symbols)
+    asof_ts = nifty.index[-1]
+    asof_date = asof_ts.strftime("%Y-%m-%d")
+    cur_month = asof_ts.strftime("%Y-%m")
 
+    sma200 = nifty.rolling(200, min_periods=200).mean()
+    latest_nifty = float(nifty.iloc[-1])
+    latest_sma = float(sma200.iloc[-1])
 
-def calc_sell_cost(notional: float) -> float:
-    exch = notional * EXCH_SEBI_RATE
-    return notional * (STT_RATE + SLIPPAGE_SIDE) + exch * (1.0 + GST_RATE) + DP_CHARGE_SELL
+    tail_above = (nifty.iloc[-CONFIRM_DAYS:] > sma200.iloc[-CONFIRM_DAYS:]).tolist()
+    all_above_3d = len(tail_above) == CONFIRM_DAYS and all(tail_above)
+    all_below_3d = len(tail_above) == CONFIRM_DAYS and not any(tail_above)
+    above_count = sum(tail_above)
+    below_count = CONFIRM_DAYS - above_count
 
+    state = load_state()
+    already_processed_today = state["last_date"] == asof_date
 
-def load_or_init_state(state_path: Path, initial_capital: float, as_of: str) -> Tuple[dict, bool]:
-    if state_path.exists():
-        return json.loads(state_path.read_text(encoding="utf-8")), False
-    state = {
-        "created_date": as_of,
-        "last_mtm_date": as_of,
-        "last_rebalance_date": None,
-        "initial_capital": initial_capital,
-        "cash_inr": initial_capital,
-        "liquidbees_inr": 0.0,
-        "holdings": {},  # sym -> {"qty": int, "avg_cost": float, "last_price": float}
-        "realized_pnl_inr": 0.0,
-        "total_friction_inr": 0.0,
-        "peak_nav_inr": initial_capital,
-    }
-    return state, True
+    # Accrue LIQUIDBEES daily return if advancing to a new market day
+    if state["last_date"] and not already_processed_today:
+        prev_ts = pd.Timestamp(state["last_date"])
+        new_days = int((nifty.index > prev_ts).sum())
+        if new_days > 0:
+            state["liquidbees"] *= (1.0 + LIQ_DAILY) ** new_days
 
+    # Initialize regime state on first run (or migration)
+    if state["regime_risk_on"] is None:
+        state["regime_risk_on"] = latest_nifty > latest_sma
 
-def accrue_liquidbees_yield(state: dict, as_of: str) -> float:
-    prev_d = dt.date.fromisoformat(state["last_mtm_date"])
-    cur_d = dt.date.fromisoformat(as_of)
-    cal_days = max(0, (cur_d - prev_d).days)
-    if cal_days <= 0 or state["liquidbees_inr"] <= 0:
-        return 0.0
-    interest = state["liquidbees_inr"] * ((1.0 + LIQUIDBEES_ANN_YIELD) ** (cal_days / 365.0) - 1.0)
-    state["liquidbees_inr"] += interest
-    return interest
+    trigger_reason = None
+    if not already_processed_today:
+        if state["regime_risk_on"] and all_below_3d:
+            state["regime_risk_on"] = False
+            trigger_reason = "DAILY_3D_CRASH_EXIT"
+        elif (not state["regime_risk_on"]) and all_above_3d:
+            state["regime_risk_on"] = True
+            trigger_reason = "DAILY_3D_REENTRY"
+        elif state["regime_risk_on"] and state["last_rebalance_month"] != cur_month:
+            trigger_reason = "MONTHLY_REBALANCE"
 
+    latest_prices = eq.iloc[-1]
+    trades_executed = []
+    friction_paid = 0.0
+    basket_vol = 0.0
+    target_exp = 0.0
 
-def mark_to_market(state: dict, close_df: pd.DataFrame) -> float:
-    last_prices = close_df.iloc[-1]
-    eq_val = 0.0
-    for sym, pos in state["holdings"].items():
-        if sym in last_prices.index and np.isfinite(last_prices[sym]):
-            pos["last_price"] = float(last_prices[sym])
-        eq_val += pos["qty"] * pos["last_price"]
-    nav = state["cash_inr"] + state["liquidbees_inr"] + eq_val
-    state["peak_nav_inr"] = max(state["peak_nav_inr"], nav)
-    return nav
+    def mark_nav() -> tuple[float, float]:
+        eq_val = 0.0
+        for sym, pos in state["positions"].items():
+            px = float(latest_prices.get(sym, pos["avg_price"]))
+            if not np.isfinite(px):
+                px = pos["avg_price"]
+            eq_val += pos["qty"] * px
+        return eq_val, eq_val + state["liquidbees"]
 
+    if trigger_reason is not None:
+        _, pre_nav = mark_nav()
+        if not state["regime_risk_on"]:
+            target_weights = {}
+        else:
+            target_weights, basket_vol, target_exp = compute_target_basket(eq, state["positions"])
 
-def execute_rebalance(
-    state: dict,
-    plan: dict,
-    close_df: pd.DataFrame,
-) -> List[dict]:
-    as_of = plan["as_of"]
-    last_prices = close_df.iloc[-1]
-    trades: List[dict] = []
+        # Desired integer share counts
+        target_qty = {}
+        for sym, w in target_weights.items():
+            px = float(latest_prices[sym])
+            if np.isfinite(px) and px > 0:
+                q = int((pre_nav * w) // px)
+                if q > 0:
+                    target_qty[sym] = q
 
-    # 1. Move LIQUIDBEES back to cash pool before resizing
-    state["cash_inr"] += state["liquidbees_inr"]
-    state["liquidbees_inr"] = 0.0
+        # Execute SELLs first to free LIQUIDBEES cash
+        for sym in sorted(set(state["positions"].keys())):
+            cur_q = state["positions"][sym]["qty"]
+            des_q = target_qty.get(sym, 0)
+            if cur_q > des_q:
+                sell_q = cur_q - des_q
+                px = float(latest_prices.get(sym, state["positions"][sym]["avg_price"]))
+                gross = sell_q * px
+                fee = gross * FEE_RATE
+                friction_paid += fee
+                state["liquidbees"] += gross - fee
+                if des_q == 0:
+                    del state["positions"][sym]
+                else:
+                    state["positions"][sym]["qty"] = des_q
+                trades_executed.append(
+                    {
+                        "date": asof_date,
+                        "reason": trigger_reason,
+                        "action": "SELL",
+                        "symbol": sym.replace(".NS", ""),
+                        "qty": sell_q,
+                        "price": round(px, 2),
+                        "fee": round(fee, 2),
+                    }
+                )
 
-    nav = mark_to_market(state, close_df)
-    target_weights: Dict[str, float] = plan["weights"]
+        # Execute BUYs next
+        for sym in sorted(target_qty.keys()):
+            cur_q = state["positions"].get(sym, {}).get("qty", 0)
+            des_q = target_qty[sym]
+            if des_q > cur_q:
+                buy_q = des_q - cur_q
+                px = float(latest_prices[sym])
+                max_affordable = int(state["liquidbees"] // (px * (1.0 + FEE_RATE)))
+                buy_q = min(buy_q, max_affordable)
+                if buy_q <= 0:
+                    continue
+                gross = buy_q * px
+                fee = gross * FEE_RATE
+                friction_paid += fee
+                state["liquidbees"] -= gross + fee
+                if cur_q > 0:
+                    old_avg = state["positions"][sym]["avg_price"]
+                    new_avg = ((cur_q * old_avg) + gross) / (cur_q + buy_q)
+                    state["positions"][sym] = {"qty": cur_q + buy_q, "avg_price": round(new_avg, 2)}
+                else:
+                    state["positions"][sym] = {"qty": buy_q, "avg_price": round(px, 2)}
+                trades_executed.append(
+                    {
+                        "date": asof_date,
+                        "reason": trigger_reason,
+                        "action": "BUY",
+                        "symbol": sym.replace(".NS", ""),
+                        "qty": buy_q,
+                        "price": round(px, 2),
+                        "fee": round(fee, 2),
+                    }
+                )
 
-    # 2. Compute target shares for every target symbol
-    target_qty: Dict[str, int] = {}
-    for sym, w in target_weights.items():
-        px = float(last_prices[sym])
-        alloc = nav * CASH_BUFFER * w
-        target_qty[sym] = int(alloc // px) if px > 0 else 0
+        if trigger_reason in ("MONTHLY_REBALANCE", "DAILY_3D_REENTRY"):
+            state["last_rebalance_month"] = cur_month
 
-    # 3. Execute SELLS (exits & trims) first to free cash
-    for sym in list(state["holdings"].keys()):
-        pos = state["holdings"][sym]
-        cur_q = int(pos["qty"])
-        tgt_q = int(target_qty.get(sym, 0))
-        if cur_q > tgt_q:
-            sell_q = cur_q - tgt_q
-            px = float(last_prices[sym]) if sym in last_prices.index else float(pos["last_price"])
-            notional = sell_q * px
-            cost = calc_sell_cost(notional)
-            proceeds = notional - cost
-            pnl = (px - pos["avg_cost"]) * sell_q - cost
+    eq_val, nav = mark_nav()
+    state["peak_nav"] = max(state["peak_nav"], nav)
+    dd_pct = (nav / state["peak_nav"] - 1.0) * 100.0
+    ret_pct = (nav / state["initial_capital"] - 1.0) * 100.0
+    eq_pct = (eq_val / nav) * 100.0 if nav > 0 else 0.0
+    liq_pct = 100.0 - eq_pct
 
-            state["cash_inr"] += proceeds
-            state["realized_pnl_inr"] += pnl
-            state["total_friction_inr"] += cost
-            trades.append({
-                "Date": as_of,
-                "Action": "SELL" if tgt_q == 0 else "TRIM",
-                "Symbol": sym,
-                "Qty": sell_q,
-                "Price": round(px, 2),
-                "Notional_INR": round(notional, 2),
-                "Friction_INR": round(cost, 2),
-                "Realized_PnL_INR": round(pnl, 2),
-            })
-            if tgt_q == 0:
-                del state["holdings"][sym]
-            else:
-                pos["qty"] = tgt_q
-                pos["last_price"] = px
-
-    # 4. Execute BUYS (new entries & adds)
-    for sym, tgt_q in target_qty.items():
-        cur_q = int(state["holdings"].get(sym, {}).get("qty", 0))
-        if tgt_q > cur_q:
-            buy_q = tgt_q - cur_q
-            px = float(last_prices[sym])
-            # Cap buy_q to available cash
-            while buy_q > 0 and (buy_q * px + calc_buy_cost(buy_q * px)) > state["cash_inr"]:
-                buy_q -= 1
-            if buy_q <= 0:
-                continue
-            notional = buy_q * px
-            cost = calc_buy_cost(notional)
-            state["cash_inr"] -= (notional + cost)
-            state["total_friction_inr"] += cost
-
-            if sym in state["holdings"]:
-                old_q = state["holdings"][sym]["qty"]
-                old_c = state["holdings"][sym]["avg_cost"]
-                new_avg = ((old_q * old_c) + notional + cost) / (old_q + buy_q)
-                state["holdings"][sym]["qty"] = old_q + buy_q
-                state["holdings"][sym]["avg_cost"] = new_avg
-                state["holdings"][sym]["last_price"] = px
-            else:
-                state["holdings"][sym] = {
-                    "qty": buy_q,
-                    "avg_cost": (notional + cost) / buy_q,
-                    "last_price": px,
+    if not already_processed_today:
+        state["last_date"] = asof_date
+        save_state(state)
+        append_csv(
+            EQUITY_CSV,
+            ["date", "nav", "ret_pct", "dd_pct", "equity_val", "liquidbees", "regime", "trigger"],
+            [
+                {
+                    "date": asof_date,
+                    "nav": round(nav, 2),
+                    "ret_pct": round(ret_pct, 2),
+                    "dd_pct": round(dd_pct, 2),
+                    "equity_val": round(eq_val, 2),
+                    "liquidbees": round(state["liquidbees"], 2),
+                    "regime": "RISK-ON" if state["regime_risk_on"] else "RISK-OFF",
+                    "trigger": trigger_reason or "HOLD",
                 }
-            trades.append({
-                "Date": as_of,
-                "Action": "BUY" if cur_q == 0 else "ADD",
-                "Symbol": sym,
-                "Qty": buy_q,
-                "Price": round(px, 2),
-                "Notional_INR": round(notional, 2),
-                "Friction_INR": round(cost, 2),
-                "Realized_PnL_INR": 0.0,
-            })
-
-    # 5. Park remaining idle cash into LIQUIDBEES
-    if state["cash_inr"] > 0:
-        state["liquidbees_inr"] = state["cash_inr"]
-        state["cash_inr"] = 0.0
-
-    state["last_rebalance_date"] = as_of
-    return trades
-
-
-def send_telegram(text: str) -> None:
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_ID", "").strip()
-    if not token or not chat_id:
-        return
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text[:3900], "parse_mode": "HTML"},
-            timeout=15,
+            ],
         )
-        resp.raise_for_status()
-    except Exception as exc:
-        print(f"Telegram alert failed: {exc}")
+        append_csv(
+            TRADES_CSV,
+            ["date", "reason", "action", "symbol", "qty", "price", "fee"],
+            trades_executed,
+        )
 
+    regime_str = "RISK-ON" if state["regime_risk_on"] else "RISK-OFF"
+    streak_str = f"{above_count}/{CONFIRM_DAYS} above" if latest_nifty > latest_sma else f"{below_count}/{CONFIRM_DAYS} below"
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="V1A_VOL_TARGET Paper-Trading Engine")
-    ap.add_argument("--symbols-csv", type=str, default="ind_nifty500list.csv")
-    ap.add_argument("--capital", type=float, default=500000.0)
-    ap.add_argument("--mode", choices=["daily", "rebalance"], default="daily")
-    ap.add_argument("--state-file", type=Path, default=Path("paper_v1a_state.json"))
-    ap.add_argument("--equity-csv", type=Path, default=Path("paper_v1a_equity.csv"))
-    ap.add_argument("--trades-csv", type=Path, default=Path("paper_v1a_trades.csv"))
-    args = ap.parse_args()
-
-    symbols = load_symbols(args.symbols_csv)
-    close_df, val_df = fetch_market_data(symbols)
-    as_of = str(close_df.index[-1].date())
-
-    state, is_new = load_or_init_state(args.state_file, args.capital, as_of)
-    accrued = accrue_liquidbees_yield(state, as_of)
-
-    should_rebalance = (
-        args.mode == "rebalance"
-        or is_new
-        or (is_last_weekday_of_month() and state.get("last_rebalance_date") != as_of)
-    )
-
-    plan = compute_target_portfolio(close_df, val_df, list(state["holdings"].keys()))
-    trades: List[dict] = []
-    if should_rebalance:
-        trades = execute_rebalance(state, plan, close_df)
-
-    nav = mark_to_market(state, close_df)
-    state["last_mtm_date"] = as_of
-    tot_ret_pct = ((nav / state["initial_capital"]) - 1.0) * 100.0
-    dd_pct = ((nav / state["peak_nav_inr"]) - 1.0) * 100.0
-    eq_val = sum(p["qty"] * p["last_price"] for p in state["holdings"].values())
-
-    # Save state
-    args.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-    # Append equity curve snapshot
-    eq_row = pd.DataFrame([{
-        "Date": as_of,
-        "NAV_INR": round(nav, 2),
-        "Total_Ret_Pct": round(tot_ret_pct, 2),
-        "DD_Pct": round(dd_pct, 2),
-        "Equity_INR": round(eq_val, 2),
-        "LiquidBees_INR": round(state["liquidbees_inr"], 2),
-        "Holdings_Count": len(state["holdings"]),
-        "Regime_ON": plan["risk_on"],
-        "Target_Eq_Exp": plan["eq_exposure"],
-        "Rebalanced": should_rebalance,
-    }])
-    if args.equity_csv.exists():
-        old_eq = pd.read_csv(args.equity_csv)
-        eq_df = pd.concat([old_eq, eq_row], ignore_index=True).drop_duplicates(subset=["Date"], keep="last")
-    else:
-        eq_df = eq_row
-    eq_df.to_csv(args.equity_csv, index=False)
-
-    # Append trades
-    if trades:
-        t_df = pd.DataFrame(trades)
-        if args.trades_csv.exists():
-            old_t = pd.read_csv(args.trades_csv)
-            t_df = pd.concat([old_t, t_df], ignore_index=True)
-        t_df.to_csv(args.trades_csv, index=False)
-
-    # Console & Telegram report
-    regime_lbl = "RISK-ON" if plan["risk_on"] else "RISK-OFF (100% LIQUIDBEES)"
     lines = [
-        f"<b>V1A_VOL_TARGET Paper Portfolio ({as_of})</b>",
-        f"NAV: <b>Rs {nav:,.0f}</b> ({tot_ret_pct:+.2f}%) | DD: {dd_pct:.2f}%",
-        f"Regime: <b>{regime_lbl}</b> (NIFTYBEES {plan['bench_close']} vs SMA200 {plan['bench_sma200']})",
-        f"Allocation: Equities Rs {eq_val:,.0f} ({eq_val/nav*100:.1f}%) | LIQUIDBEES Rs {state['liquidbees_inr']:,.0f} ({state['liquidbees_inr']/nav*100:.1f}%)",
-        f"Basket Vol: {plan['port_vol_ann']}% -> Target Exposure: {plan['eq_exposure']*100:.1f}% | Friction Paid: Rs {state['total_friction_inr']:,.0f}",
+        f"V1A_VOL_TARGET + DAILY 3D GATE ({asof_date})",
+        f"NAV: Rs {nav:,.0f} ({ret_pct:+.2f}%) | DD: {dd_pct:.2f}%",
+        f"Regime: {regime_str} (NIFTYBEES {latest_nifty:.2f} vs SMA200 {latest_sma:.2f} | {streak_str})",
+        f"Allocation: Equities Rs {eq_val:,.0f} ({eq_pct:.1f}%) | LIQUIDBEES Rs {state['liquidbees']:,.0f} ({liq_pct:.1f}%)",
     ]
-    if accrued > 0:
-        lines.append(f"LIQUIDBEES Yield Accrued: +Rs {accrued:,.2f}")
+    if trigger_reason:
+        lines.append(
+            f"Action: {trigger_reason} | Basket Vol: {basket_vol*100:.2f}% -> Target Exp: {target_exp*100:.1f}% | Friction: Rs {friction_paid:,.0f}"
+        )
+    else:
+        lines.append("Action: HOLD (no rebalance or 3D regime flip)")
 
-    if trades:
-        lines.append("\n<b>REBALANCE TRADES EXECUTED:</b>")
-        for t in trades:
-            pnl_s = f" | PnL Rs {t['Realized_PnL_INR']:+,.0f}" if t["Action"] in ("SELL", "TRIM") else ""
-            lines.append(f"• {t['Action']} <b>{html.escape(t['Symbol'])}</b>: {t['Qty']} @ Rs {t['Price']}{pnl_s}")
+    if trades_executed:
+        lines.append("")
+        lines.append("TRADES EXECUTED:")
+        for tr in trades_executed:
+            lines.append(f"- {tr['action']} {tr['symbol']}: {tr['qty']} @ Rs {tr['price']:.2f}")
 
-    if state["holdings"]:
-        lines.append("\n<b>CURRENT PAPER HOLDINGS:</b>")
-        for sym, pos in sorted(state["holdings"].items()):
-            u_pnl = (pos["last_price"] - pos["avg_cost"]) / pos["avg_cost"] * 100.0
-            wt = (pos["qty"] * pos["last_price"]) / nav * 100.0
-            lines.append(f"• <b>{html.escape(sym)}</b>: {pos['qty']} qty @ Rs {pos['last_price']:.2f} ({u_pnl:+.1f}% | {wt:.1f}%)")
+    lines.append("")
+    lines.append("CURRENT PAPER HOLDINGS:")
+    if not state["positions"]:
+        lines.append("- 100% LIQUIDBEES (Cash Defense)")
+    else:
+        for sym in sorted(state["positions"].keys()):
+            pos = state["positions"][sym]
+            px = float(latest_prices.get(sym, pos["avg_price"]))
+            pnl = (px / pos["avg_price"] - 1.0) * 100.0 if pos["avg_price"] > 0 else 0.0
+            wt = (pos["qty"] * px / nav) * 100.0 if nav > 0 else 0.0
+            lines.append(f"- {sym.replace('.NS', '')}: {pos['qty']} qty @ Rs {px:.2f} ({pnl:+.1f}% | {wt:.1f}%)")
 
     msg = "\n".join(lines)
-    print(msg.replace("<b>", "").replace("</b>", ""))
+    print(msg)
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write("```text\n" + msg + "\n```\n")
+
     send_telegram(msg)
 
 
