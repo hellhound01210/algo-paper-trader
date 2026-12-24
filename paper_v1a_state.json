@@ -1,0 +1,63 @@
+{
+  "created_date": "2026-12-23",
+  "last_mtm_date": "2026-12-23",
+  "last_rebalance_date": "2026-12-23",
+  "initial_capital": 500000.0,
+  "cash_inr": 0.0,
+  "liquidbees_inr": 70115.32841323718,
+  "holdings": {
+    "CUPID": {
+      "qty": 74,
+      "avg_cost": 409.14252676449996,
+      "last_price": 408.25
+    },
+    "SANSERA": {
+      "qty": 7,
+      "avg_cost": 5231.011323099349,
+      "last_price": 5219.60009765625
+    },
+    "RUBICON": {
+      "qty": 17,
+      "avg_cost": 2151.8942155323257,
+      "last_price": 2147.199951171875
+    },
+    "LAURUSLABS": {
+      "qty": 15,
+      "avg_cost": 2887.5992219086743,
+      "last_price": 2881.300048828125
+    },
+    "DIVISLAB": {
+      "qty": 3,
+      "avg_cost": 12915.173894462001,
+      "last_price": 12887.0
+    },
+    "ATHERENERG": {
+      "qty": 14,
+      "avg_cost": 2164.6219316676516,
+      "last_price": 2159.89990234375
+    },
+    "SAILIFE": {
+      "qty": 19,
+      "avg_cost": 2222.748732775651,
+      "last_price": 2217.89990234375
+    },
+    "ANANDRATHI": {
+      "qty": 34,
+      "avg_cost": 2507.469937452,
+      "last_price": 2502.0
+    },
+    "SONACOMS": {
+      "qty": 52,
+      "avg_cost": 980.9398657750814,
+      "last_price": 978.7999877929688
+    },
+    "CPPLUS": {
+      "qty": 8,
+      "avg_cost": 4443.693726084,
+      "last_price": 4434.0
+    }
+  },
+  "realized_pnl_inr": 0.0,
+  "total_friction_inr": 937.7748582471958,
+  "peak_nav_inr": 500000.0
+}
