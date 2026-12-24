@@ -1,0 +1,64 @@
+name: V1A_VOL_TARGET Paper Trader (NIFTY 500 CNC)
+
+on:
+  schedule:
+    # 10:45 UTC = 16:15 IST (Mon-Fri, after NSE close)
+    - cron: "45 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "daily (MTM + auto month-end rebalance) or rebalance (force now)"
+        required: true
+        default: "daily"
+        type: choice
+        options:
+          - daily
+          - rebalance
+      capital:
+        description: "Initial paper capital in INR (used only on Day 1 init)"
+        required: false
+        default: "500000"
+
+permissions:
+  contents: write
+
+jobs:
+  paper_trade:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy yfinance requests
+
+      - name: Run V1A_VOL_TARGET Paper Trader
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: |
+          python3 paper_v1a_vol_target.py \
+            --symbols-csv ind_nifty500list.csv \
+            --capital "${{ github.event.inputs.capital || '500000' }}" \
+            --mode "${{ github.event.inputs.mode || 'daily' }}" | tee paper_v1a_report.txt
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+          cat paper_v1a_report.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit updated paper portfolio state & logs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add paper_v1a_state.json paper_v1a_equity.csv
+          if [ -f paper_v1a_trades.csv ]; then
+            git add paper_v1a_trades.csv
+          fi
+          git diff --staged --quiet || git commit -m "Update V1A_VOL_TARGET paper portfolio ($(date -u +'%Y-%m-%d'))"
+          git push
