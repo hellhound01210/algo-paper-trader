@@ -1,0 +1,50 @@
+{
+  "initial_capital": 500000.0,
+  "last_date": "2026-12-24",
+  "last_rebalance_month": "2026-12",
+  "liquidbees": 49732.556961303766,
+  "peak_nav": 500000.0,
+  "positions": {
+    "ANANDRATHI.NS": {
+      "avg_price": 2480.0,
+      "qty": 36
+    },
+    "ATHERENERG.NS": {
+      "avg_price": 2160.6,
+      "qty": 15
+    },
+    "CUPID.NS": {
+      "avg_price": 405.35,
+      "qty": 76
+    },
+    "DIVISLAB.NS": {
+      "avg_price": 12929.0,
+      "qty": 4
+    },
+    "LAURUSLABS.NS": {
+      "avg_price": 2916.0,
+      "qty": 15
+    },
+    "RUBICON.NS": {
+      "avg_price": 2098.7,
+      "qty": 18
+    },
+    "SAILIFE.NS": {
+      "avg_price": 2250.6,
+      "qty": 20
+    },
+    "SANSERA.NS": {
+      "avg_price": 5393.2,
+      "qty": 7
+    },
+    "SONACOMS.NS": {
+      "avg_price": 973.95,
+      "qty": 54
+    },
+    "STLTECH.NS": {
+      "avg_price": 577.2,
+      "qty": 49
+    }
+  },
+  "regime_risk_on": true
+}
