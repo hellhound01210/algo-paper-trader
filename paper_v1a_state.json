@@ -1,8 +1,8 @@
 {
   "initial_capital": 500000.0,
-  "last_date": "2026-12-28",
+  "last_date": "2026-12-29",
   "last_rebalance_month": "2026-12",
-  "liquidbees": 49744.98668015156,
+  "liquidbees": 49757.4195055742,
   "peak_nav": 500000.0,
   "positions": {
     "ANANDRATHI.NS": {
