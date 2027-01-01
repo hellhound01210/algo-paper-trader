@@ -1,8 +1,8 @@
 {
   "initial_capital": 500000.0,
-  "last_date": "2026-12-31",
-  "last_rebalance_month": "2026-12",
-  "liquidbees": 49782.294479249955,
+  "last_date": "2027-01-01",
+  "last_rebalance_month": "2027-01",
+  "liquidbees": 62837.91671859508,
   "peak_nav": 500000.0,
   "positions": {
     "ANANDRATHI.NS": {
@@ -14,12 +14,12 @@
       "qty": 15
     },
     "CUPID.NS": {
-      "avg_price": 405.35,
-      "qty": 76
+      "avg_price": 348.12,
+      "qty": 105
     },
     "DIVISLAB.NS": {
       "avg_price": 12929.0,
-      "qty": 4
+      "qty": 3
     },
     "LAURUSLABS.NS": {
       "avg_price": 2916.0,
@@ -39,11 +39,11 @@
     },
     "SONACOMS.NS": {
       "avg_price": 973.95,
-      "qty": 54
+      "qty": 49
     },
     "STLTECH.NS": {
       "avg_price": 577.2,
-      "qty": 49
+      "qty": 48
     }
   },
   "regime_risk_on": true
