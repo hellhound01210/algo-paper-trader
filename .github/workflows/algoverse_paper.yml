@@ -36,8 +36,21 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+      - name: Route traffic through smartphone IP
+        run: |
+          sudo tailscale set --exit-node="${{ secrets.TAILSCALE_EXIT_NODE }}" --exit-node-allow-lan-access=true
+          sleep 2
+          echo "Active Public IP:"
+          curl -sS --max-time 15 https://ifconfig.me && echo ""
+
       - name: Run NIFTY ATM PE EOD Replay & Option Archiver
         env:
+          ANGEL_API_ROOT: https://apiconnect.angelone.in
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_CODE }}
           ANGEL_MPIN: ${{ secrets.ANGEL_PIN }}
@@ -48,6 +61,10 @@ jobs:
           TIMEFRAME_MIN: ${{ github.event.inputs.timeframe_min }}
           SLIPPAGE_PCT: ${{ github.event.inputs.slippage_pct }}
         run: python algoverse_paper_bot.py
+
+      - name: Disconnect exit node before Git push
+        if: always()
+        run: sudo tailscale set --exit-node= || true
 
       - name: Commit paper trade logs & Parquet option archive
         if: always()
