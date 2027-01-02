@@ -1,6 +1,6 @@
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +13,11 @@ from SmartApi import SmartConnect
 # ==========================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 NIFTY_SPOT_TOKEN = "99926000"
+SMARTAPI_ENDPOINTS = [
+    "https://apiconnect-v2.angelone.in",
+    "https://apiconnect.angelone.in",
+]
+SMARTAPI_TIMEOUT_SEC = 30
 SCRIP_MASTER_URLS = [
     "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScripMaster.json",
     "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json",
@@ -99,22 +104,49 @@ def calc_nse_option_charges(buy_px: float, sell_px: float, qty: int) -> float:
 
 
 # ==========================================================
-# SMARTAPI HELPERS (WITH RATE-LIMIT THROTTLING)
+# SMARTAPI HELPERS (V2 ENDPOINT FALLBACK + RATE THROTTLING)
 # ==========================================================
 def connect_smartapi() -> SmartConnect:
-    smart = SmartConnect(api_key=os.environ["ANGEL_API_KEY"])
-    totp = pyotp.TOTP(os.environ["ANGEL_TOTP_SECRET"]).now()
-    session = smart.generateSession(
-        os.environ["ANGEL_CLIENT_ID"],
-        os.environ["ANGEL_MPIN"],
-        totp,
+    api_key = os.environ["ANGEL_API_KEY"].strip()
+    client_id = os.environ["ANGEL_CLIENT_ID"].strip()
+    mpin = os.environ["ANGEL_MPIN"].strip()
+    totp_secret = os.environ["ANGEL_TOTP_SECRET"].strip()
+
+    custom_root = os.getenv("ANGEL_API_ROOT", "").strip()
+    endpoints = [custom_root] if custom_root else SMARTAPI_ENDPOINTS
+
+    errors = []
+    for root_url in endpoints:
+        try:
+            print(f"Trying SmartAPI login via {root_url} (timeout={SMARTAPI_TIMEOUT_SEC}s)...")
+            smart = SmartConnect(
+                api_key=api_key,
+                root=root_url,
+                timeout=SMARTAPI_TIMEOUT_SEC,
+            )
+            totp = pyotp.TOTP(totp_secret).now()
+            session = smart.generateSession(client_id, mpin, totp)
+            if session and session.get("status"):
+                print(f"Connected to SmartAPI via {root_url}")
+                return smart
+            err_msg = f"{root_url}: login rejected -> {session}"
+            print(err_msg)
+            errors.append(err_msg)
+        except Exception as exc:
+            err_msg = f"{root_url}: {type(exc).__name__} -> {exc}"
+            print(err_msg)
+            errors.append(err_msg)
+
+    full_err = "\n".join(errors)
+    send_telegram(
+        f"<b>NIFTY PE Bot Login Failed</b>\n"
+        f"Could not connect to Angel One SmartAPI on any endpoint:\n"
+        f"<code>{full_err[:800]}</code>"
     )
-    if not session or not session.get("status"):
-        raise RuntimeError(f"SmartAPI login failed: {session}")
-    return smart
+    raise RuntimeError(f"SmartAPI login failed on all endpoints:\n{full_err}")
 
 
-def load_nearest_nifty_chain(target_date) -> tuple[list[dict], datetime.date]:
+def load_nearest_nifty_chain(target_date: date) -> tuple[list[dict], date]:
     """Downloads Angel One ScripMaster and returns nearest unexpired weekly NIFTY CE+PE chain."""
     data = None
     last_err = None
@@ -208,7 +240,7 @@ def pick_atm_pe(spot_price: float, chain: list[dict]) -> dict:
 # ==========================================================
 # EOD SIGNAL DETECTION & 1-MINUTE OPTION REPLAY
 # ==========================================================
-def extract_day_signals(spot_df: pd.DataFrame, target_date) -> list[dict]:
+def extract_day_signals(spot_df: pd.DataFrame, target_date: date) -> list[dict]:
     """
     Computes 9/36 EMA on warmed-up spot bars and returns up to 3 confirmed
     bearish crossover windows for target_date, each paired with its subsequent
@@ -271,7 +303,7 @@ def simulate_variant_on_1m(
     sig: dict,
     contract: dict,
     cfg: dict,
-    target_date,
+    target_date: date,
 ) -> dict | None:
     """Walks real 1-minute option OHLC bars from confirmed entry_ts to exit."""
     entry_ts = sig["entry_ts"]
@@ -401,7 +433,7 @@ def archive_atm_option_chain(
     spot_1m: pd.DataFrame,
     cached_opt_dfs: dict[str, pd.DataFrame],
     traded_symbols: set[str],
-    target_date,
+    target_date: date,
 ) -> int:
     """Saves today's NIFTY Spot 1m and ATM ± 5 CE/PE 1m candles to Parquet."""
     ARCHIVE_DIR.mkdir(exist_ok=True)
@@ -448,7 +480,7 @@ def archive_atm_option_chain(
 # ==========================================================
 # IDEMPOTENT CSV STORAGE & CUMULATIVE SCOREBOARD
 # ==========================================================
-def save_trades_idempotent(target_date, new_rows: list[dict]) -> pd.DataFrame:
+def save_trades_idempotent(target_date: date, new_rows: list[dict]) -> pd.DataFrame:
     """Replaces any prior rows for (target_date, TIMEFRAME_MIN) so manual re-runs stay clean."""
     if TRADES_CSV.exists():
         df = pd.read_csv(TRADES_CSV)
@@ -503,7 +535,10 @@ def main() -> None:
     else:
         target_date = now_ist().date()
 
-    print(f"Running EOD NIFTY PE Replay for {target_date} ({TIMEFRAME_MIN}m EMA, {SLIPPAGE_PCT*100:.1f}% slip)...")
+    print(
+        f"Running EOD NIFTY PE Replay for {target_date} "
+        f"({TIMEFRAME_MIN}m EMA, {SLIPPAGE_PCT*100:.1f}% slip)..."
+    )
 
     smart = connect_smartapi()
 
@@ -587,7 +622,11 @@ def main() -> None:
         )
 
     cum_block = format_cumulative_block(all_trades_df)
-    details_block = ("\n\n" + "\n\n".join(trade_details)) if trade_details else "\n<i>No 9/36 EMA cross-down signals between 09:30 and 15:14.</i>"
+    details_block = (
+        ("\n\n" + "\n\n".join(trade_details))
+        if trade_details
+        else "\n<i>No 9/36 EMA cross-down signals between 09:30 and 15:14.</i>"
+    )
 
     msg = (
         f"<b>NIFTY PE EOD Replay ({target_date})</b>\n"
