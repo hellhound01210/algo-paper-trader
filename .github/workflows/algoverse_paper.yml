@@ -1,0 +1,45 @@
+name: Algoverse NIFTY PE Paper Bot
+
+on:
+  schedule:
+    - cron: "52 3 * * 1-5"   # 09:22 IST Mon-Fri
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  paper-trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run NIFTY ATM PE Paper Bot
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+        run: python algoverse_paper_bot.py
+
+      - name: Commit paper trade logs & option ticks
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add paper_trades.csv option_ticks/ || true
+          git diff --cached --quiet || git commit -m "Log NIFTY PE paper trades $(date +'%Y-%m-%d')"
+          git push
