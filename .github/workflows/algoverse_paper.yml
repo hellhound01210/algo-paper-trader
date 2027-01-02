@@ -1,17 +1,28 @@
-name: Algoverse NIFTY PE Paper Bot
+name: Algoverse NIFTY PE EOD Replay
 
 on:
-  schedule:
-    - cron: "52 3 * * 1-5"   # 09:22 IST Mon-Fri
   workflow_dispatch:
+    inputs:
+      target_date:
+        description: "Trading date YYYY-MM-DD (leave blank for today IST)"
+        required: false
+        default: ""
+      timeframe_min:
+        description: "Spot EMA timeframe in minutes (5 or 3)"
+        required: false
+        default: "5"
+      slippage_pct:
+        description: "Per-side slippage % on option premium (e.g. 1.0 or 0.5)"
+        required: false
+        default: "1.0"
 
 permissions:
   contents: write
 
 jobs:
-  paper-trade:
+  eod-replay:
     runs-on: ubuntu-latest
-    timeout-minutes: 358
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -25,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run NIFTY ATM PE Paper Bot
+      - name: Run NIFTY ATM PE EOD Replay & Option Archiver
         env:
           ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
@@ -33,13 +44,16 @@ jobs:
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ID: ${{ secrets.TELEGRAM_ID }}
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+          TIMEFRAME_MIN: ${{ github.event.inputs.timeframe_min }}
+          SLIPPAGE_PCT: ${{ github.event.inputs.slippage_pct }}
         run: python algoverse_paper_bot.py
 
-      - name: Commit paper trade logs & option ticks
+      - name: Commit paper trade logs & Parquet option archive
         if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add paper_trades.csv option_ticks/ || true
-          git diff --cached --quiet || git commit -m "Log NIFTY PE paper trades $(date +'%Y-%m-%d')"
+          git add paper_trades.csv option_archive/ || true
+          git diff --cached --quiet || git commit -m "EOD NIFTY PE replay & archive $(date +'%Y-%m-%d')"
           git push
