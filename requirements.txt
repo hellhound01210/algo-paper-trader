@@ -6,3 +6,4 @@ websocket-client
 logzero
 requests
 pycryptodome
+pyarrow
